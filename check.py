@@ -1,7 +1,8 @@
-"""Regression check: convert every PDF in test_papers/ and print a results table.
+"""Regression check: convert every PDF in a folder and print a results table.
 
-  python check.py                 # table only; EPUBs go to out/check/
-  python check.py --expected      # also list the caption numbers behind "expected"
+  python check.py                     # test_papers/; EPUBs go to out/check/
+  python check.py holdout_papers      # another folder; EPUBs go to out/check_holdout_papers/
+  python check.py --expected          # also list the caption numbers behind "expected"
 
 Columns
   chap / head        chapters in the EPUB / heading lines found (title excluded)
@@ -77,13 +78,20 @@ def merged_lines(pages, body_size):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("folder", nargs="?", default="test_papers", help="folder of PDFs (default test_papers)")
     ap.add_argument("--expected", action="store_true", help="list caption numbers found")
-    ap.add_argument("--out", default="out/check")
+    ap.add_argument("--out", help="where the EPUBs go (default out/check, or out/check_<folder>)")
     a = ap.parse_args()
+    name = os.path.basename(os.path.normpath(a.folder))
+    a.out = a.out or ("out/check" if name == "test_papers" else f"out/check_{name}")
     os.makedirs(a.out, exist_ok=True)
 
+    paths = sorted(glob.glob(os.path.join(a.folder, "*.pdf")))
+    if not paths:
+        print(f"no PDFs in {a.folder}")
+        return 1
     rows = []
-    for path in sorted(glob.glob("test_papers/*.pdf")):
+    for path in paths:
         name = short_name(path)
         with pdfplumber.open(path) as pdf:
             exp = expected_counts(pdf)

@@ -33,6 +33,8 @@ import math
 import os
 import re
 import statistics
+import sys
+import traceback
 import uuid
 import zipfile
 from collections import Counter
@@ -1090,9 +1092,10 @@ def write_epub(path, title, chapters, fig_chapters, images):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Convert a research PDF into an e-ink friendly EPUB.")
-    ap.add_argument("pdf")
-    ap.add_argument("-o", "--out", help="output .epub (default: next to the PDF)")
+    ap = argparse.ArgumentParser(description="Convert research PDFs into e-ink friendly EPUBs.")
+    ap.add_argument("pdf", nargs="+")
+    ap.add_argument("-o", "--out", help="output .epub (one PDF only; default: next to the PDF)")
+    ap.add_argument("--out-dir", help="write each EPUB into this folder instead of next to its PDF")
     ap.add_argument("--zoom", type=float, default=1.0,
                     help="magnification for figures without text; 1.0 = printed size on a 220 ppi screen")
     ap.add_argument("--text-px", type=int, default=20,
@@ -1100,10 +1103,31 @@ def main():
     ap.add_argument("--dither", action="store_true", help="4-level gray dithering for images")
     ap.add_argument("--debug-dir", help="also save every image as PNG here for checking")
     a = ap.parse_args()
-    out = a.out or os.path.splitext(a.pdf)[0] + ".epub"
-    stats = convert(a.pdf, out, zoom=a.zoom, dither=a.dither, debug_dir=a.debug_dir, text_px=a.text_px)
-    print(f"wrote {out}: {stats}")
+    if a.out and len(a.pdf) > 1:
+        ap.error("-o/--out takes one PDF; use --out-dir for several")
+    if a.out_dir:
+        os.makedirs(a.out_dir, exist_ok=True)
+    failed = 0
+    for pdf_path in a.pdf:
+        stem = os.path.splitext(os.path.basename(pdf_path))[0]
+        out = a.out or os.path.join(a.out_dir or os.path.dirname(os.path.abspath(pdf_path)), stem + ".epub")
+        part = out + ".part"     # finished files only appear under the final name (calibre auto-add)
+        print(f"converting {pdf_path}")
+        try:
+            stats = convert(pdf_path, part, zoom=a.zoom, dither=a.dither, debug_dir=a.debug_dir,
+                            text_px=a.text_px)
+            os.replace(part, out)
+            print(f"  wrote {out}: {stats}")
+        except Exception:
+            failed += 1
+            traceback.print_exc()
+            if os.path.exists(part):
+                os.remove(part)
+            print(f"  FAILED: {pdf_path}")
+    if len(a.pdf) > 1:
+        print(f"done: {len(a.pdf) - failed} converted, {failed} failed")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
