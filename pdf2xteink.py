@@ -170,6 +170,17 @@ def glyph_entry(fontname, code):
     return None, "unknown", f"#{code}"
 
 
+def unreliable_box(c):
+    """Glyph whose box says little about where its ink is: unknown glyphs, and fonts marked
+    place_by_baseline in glyphs.json (LaTeX's circle font draws bullets 6pt below its box)."""
+    if not c["text"].startswith("(cid:"):
+        return False
+    if char_text(c) == UNKNOWN:
+        return True
+    short = short_font(c["fontname"])
+    return any(fam.get("place_by_baseline") and any(m in short for m in fam["match"]) for fam in glyph_db()["fonts"])
+
+
 def cid_text(t, fontname):
     """Text for a "(cid:N)" glyph: its mapping from glyphs.json, or UNKNOWN."""
     try:
@@ -262,6 +273,15 @@ COMBINING_FALLBACK = {"̂": "ˆ", "̃": "˜", "̄": "¯", "̇": "˙", "̈": "¨"
                       "⃗": "→"}
 
 
+def same_baseline(a, b):
+    """Accent a can sit on letter b: TeX puts an accent on the letter's baseline, raised a
+    little over tall letters (glyph boxes are unreliable for this; the text matrix isn't)."""
+    if not (a.get("matrix") and b.get("matrix")):
+        return True
+    d = a["matrix"][5] - b["matrix"][5]       # > 0: the accent's baseline is higher
+    return -1.5 <= d <= 4.0
+
+
 def attach_accents(chars):
     """Accents placed over a letter (they overlap it horizontally, which ordinary text
     never does) attach to that letter. Returns {"on": {id(letter): [combining]},
@@ -274,7 +294,7 @@ def attach_accents(chars):
         aw = max(a["x1"] - a["x0"], 0.1)
         best, best_ov = None, 0.0
         for b in chars:
-            if b is a or not char_text(b).strip() or char_text(b) in ACCENT_COMBINING:
+            if b is a or not char_text(b).strip() or char_text(b) in ACCENT_COMBINING                     or not same_baseline(a, b):
                 continue
             ov = min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])
             if ov > best_ov:
@@ -305,8 +325,10 @@ class Line:
         self.page = page_no
         self.x0 = min(c["x0"] for c in chars)
         self.x1 = max(c["x1"] for c in chars)
-        self.top = min(c["top"] for c in chars)
-        self.bottom = max(c["bottom"] for c in chars)
+        # an unknown glyph's box can be far off its ink: it doesn't set the line's height
+        vert = [c for c in chars if not unreliable_box(c)] or chars
+        self.top = min(c["top"] for c in vert)
+        self.bottom = max(c["bottom"] for c in vert)
         self.kind = "other"          # body | heading | caption | math | header | other
         self.level = 0
         self.small = []              # attached small chars
@@ -330,6 +352,8 @@ class Line:
         base_bot = statistics.median(c["bottom"] for c in main)
         mid = (base_top + base_bot) / 2
         marks = attach_accents(chars)
+        known = [c for c in self.chars if not (c["text"].startswith("(cid:") and char_text(c) == UNKNOWN)]
+        band = (min(c["top"] for c in known), max(c["bottom"] for c in known)) if known else (self.top, self.bottom)
         prev = None
         for c in chars:
             if id(c) in marks["drop"]:
@@ -353,7 +377,8 @@ class Line:
                 elif cmid > mid + 1.0:
                     script = "sub"
             out.append({"text": t, "bold": is_bold(c["fontname"]),
-                        "italic": is_italic(c["fontname"]), "script": script, "x": c["x0"]})
+                        "italic": is_italic(c["fontname"]), "script": script, "x": c["x0"], "c": c,
+                        "band": band})
             prev = c
         # stacked scripts (x_v^(i)) arrive interleaved by x; emit subscript run, then superscript run
         res, i = [], 0
@@ -494,9 +519,16 @@ def build_lines(page, page_no, body_size, gutter=None):
     small = [c for c in chars if c["size"] < 0.88 * body_size]
 
     # cluster main chars by vertical centre
+    def ccy(c):
+        """Vertical centre used for grouping. An unknown glyph's box can be far from its
+        ink (TeX's circle-font bullet sits 6pt high), so use its baseline instead."""
+        if unreliable_box(c) and c.get("matrix"):
+            return float(page.height) - c["matrix"][5] - 0.3 * c["size"]
+        return (c["top"] + c["bottom"]) / 2
+    unknown = unreliable_box
     big.sort(key=lambda c: ((c["top"] + c["bottom"]) / 2, c["x0"]))
     rows = []
-    for c in big:
+    for c in (c for c in big if not unknown(c)):
         cy = (c["top"] + c["bottom"]) / 2
         for r in rows:
             if abs(r["cy"] - cy) <= 0.35 * c["size"]:
@@ -505,11 +537,26 @@ def build_lines(page, page_no, body_size, gutter=None):
                 break
         else:
             rows.append({"cy": cy, "chars": [c]})
+    for c in (c for c in big if unknown(c)):     # join the nearest row without moving it
+        k = side(c["x0"], c["x1"], gutter)
+        best, bestd = None, 0.6 * c["size"]
+        for r in rows:                              # rows still hold both columns: use this one's
+            mine = [d for d in r["chars"] if side(d["x0"], d["x1"], gutter) in (k, 0)
+                    and abs(d["x0"] - c["x1"]) < 3 * c["size"]]
+            if mine:
+                dist = abs(statistics.median((d["top"] + d["bottom"]) / 2 for d in mine) - ccy(c))
+                if dist <= bestd:
+                    best, bestd = r, dist
+        if best:
+            best["chars"].append(c)
+        else:
+            rows.append({"cy": ccy(c), "chars": [c]})
     lines = [Line(part, page_no) for r in rows for part in split_at_gutter(r["chars"], gutter, body_size)]
 
     # small chars: attach to a main line if they sit inside/next to it, else own lines
     orphan = []
     base_bot = {id(ln): statistics.median(c["bottom"] for c in ln.chars) for ln in lines}
+    placed = []                      # (small char, line it joined) in x order
     for c in sorted(small, key=lambda c: c["x0"]):
         cy = (c["top"] + c["bottom"]) / 2
         cside = side(c["x0"], c["x1"], gutter)
@@ -522,6 +569,12 @@ def build_lines(page, page_no, body_size, gutter=None):
                 d = abs(cy - (ln.top + ln.bottom) / 2)
                 if d < bestd:
                     best, bestd = ln, d
+        # a script character touching the previous one on the same baseline ("L" then
+        # its subscript "i" inside a fraction) joins the same line
+        for d, dl in placed[-6:]:
+            if dl is not None and abs((d["top"] + d["bottom"]) / 2 - cy) < 1.5 and -0.5 < c["x0"] - d["x1"] < 1.0                     and abs(d["bottom"] - c["bottom"]) < 2.5:
+                best = dl
+        placed.append((c, best if best is not None and best.size() >= 0.88 * body_size else None))
         if best is not None and best.size() >= 0.88 * body_size:
             best.small.append(c)
             if is_small_cap(c, base_bot[id(best)]):
@@ -543,22 +596,27 @@ def build_lines(page, page_no, body_size, gutter=None):
         else:
             srows.append({"cy": cy, "chars": [c]})
     lines += [Line(part, page_no) for r in srows for part in split_at_gutter(r["chars"], gutter, body_size)]
-    # an accent on a short row of its own, just above the letter it overlaps, belongs to
-    # that letter's line (attach_accents then combines them)
-    for ln in [l for l in lines if len(l.chars) + len(l.small) <= 8]:
+    # an accent whose letter ended up on another row (its own short row above the letter,
+    # or a math-extension glyph whose box hangs a line lower than its ink) moves to the
+    # line holding the letter it overlaps on the same baseline; attach_accents combines them
+    def bases(a, cs):
+        return [b for b in cs if b is not a and char_text(b).strip() and char_text(b) not in ACCENT_COMBINING
+                and same_baseline(a, b)
+                and min(a["x1"], b["x1"]) - max(a["x0"], b["x0"]) >= 0.4 * min(a["x1"] - a["x0"], b["x1"] - b["x0"])]
+    for ln in list(lines):
         for a in [c for c in ln.chars + ln.small if char_text(c) in ACCENT_COMBINING]:
+            if bases(a, ln.chars + ln.small):
+                continue                     # its letter is on this line already
             acy = (a["top"] + a["bottom"]) / 2
             best, bestd = None, 1e9
             for m in lines:
                 if m is ln or not m.chars:
                     continue
                 mcy = (m.top + m.bottom) / 2
-                if not 0 < mcy - acy <= 1.2 * m.size():
+                if abs(mcy - acy) > 1.5 * m.size():
                     continue
-                over = [b for b in m.chars + m.small if char_text(b).strip()
-                        and min(a["x1"], b["x1"]) - max(a["x0"], b["x0"]) >= 0.4 * min(a["x1"] - a["x0"], b["x1"] - b["x0"])]
-                if over and mcy - acy < bestd:
-                    best, bestd = m, mcy - acy
+                if bases(a, m.chars + m.small) and abs(mcy - acy) < bestd:
+                    best, bestd = m, abs(mcy - acy)
             if best is not None:
                 (ln.chars if a in ln.chars else ln.small).remove(a)
                 best.small.append(a)
@@ -566,8 +624,10 @@ def build_lines(page, page_no, body_size, gutter=None):
             ln.chars, ln.small = ln.small, []
     lines = [l for l in lines if l.chars]
     for ln in lines:
-        ln.top = min(c["top"] for c in ln.chars + ln.small)
-        ln.bottom = max(c["bottom"] for c in ln.chars + ln.small)
+        # an unknown glyph's box can be far off its ink: it doesn't stretch the line
+        vert = [c for c in ln.chars + ln.small if not unknown(c)] or ln.chars + ln.small
+        ln.top = min(c["top"] for c in vert)
+        ln.bottom = max(c["bottom"] for c in vert)
         ln.x0 = min(c["x0"] for c in ln.chars + ln.small)
         ln.x1 = max(c["x1"] for c in ln.chars + ln.small)
     lines.sort(key=lambda l: (round(l.top), l.x0))
@@ -1362,10 +1422,47 @@ def esc(s):
     return html.escape(s, quote=False)
 
 
+INLINE_IMAGE = None      # set by convert(): chars, alt -> <img> html for a token with an unknown glyph
+
+
+def inline_unknown(words):
+    """Replace each space-separated token that still contains an unknown glyph by an
+    inline image of that token (when convert() provides INLINE_IMAGE), else show '?'."""
+    out, tok = [], []
+
+    def close():
+        if tok and any(UNKNOWN in w["text"] for w in tok):
+            alt = "".join(w["text"] for w in tok).replace(UNKNOWN, "?")
+            chars = [w["c"] for w in tok if "c" in w]
+            band = next((w["band"] for w in tok if "band" in w), None)
+            raw = INLINE_IMAGE(chars, alt, band) if (INLINE_IMAGE and chars) else None
+            if raw:
+                out.append({"text": "", "raw": raw, "bold": False, "italic": False, "script": ""})
+            else:
+                out.extend(dict(w, text=w["text"].replace(UNKNOWN, "?")) for w in tok)
+        else:
+            out.extend(tok)
+        tok.clear()
+    for w in words:
+        if w["text"] == " ":
+            close()
+            out.append(w)
+        else:
+            tok.append(w)
+    close()
+    return out
+
+
 def words_to_html(words):
     out, cur, curfmt = [], [], None
-    words = [dict(w, text=w["text"].replace(UNKNOWN, "?")) for w in words]
-    for w in words:
+    for w in inline_unknown(words):
+        if "raw" in w:                       # an inline image: emitted as is
+            if cur:
+                out.append((curfmt, "".join(cur)))
+                cur = []
+            out.append(("raw", w["raw"]))
+            curfmt = None
+            continue
         fmt = (w["bold"], w["italic"] and not w["bold"], w["script"]) if w["text"] != " " else curfmt
         if fmt != curfmt and cur:
             out.append((curfmt, "".join(cur)))
@@ -1376,6 +1473,9 @@ def words_to_html(words):
         out.append((curfmt, "".join(cur)))
     res = []
     for fmt, t in out:
+        if fmt == "raw":
+            res.append(t)
+            continue
         s = esc(t)
         if fmt is None:
             res.append(s)
@@ -1579,6 +1679,23 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
             os.makedirs(debug_dir, exist_ok=True)
             img.save(os.path.join(debug_dir, name.replace("/", "_").replace(".jpg", ".png")))
         return name
+
+    def inline_image(chars, alt, band=None):
+        """Inline math with a glyph glyphs.json doesn't know: a small image of the token,
+        sized to the text (height in em from the characters' own box)."""
+        pno = chars[0]["page_number"] - 1
+        pad = 0.25 * max(c["size"] for c in chars)          # unknown glyphs' ink can overhang their box
+        x0, x1 = min(c["x0"] for c in chars) - pad, max(c["x1"] for c in chars) + pad
+        # height from the line's ordinary characters: an unknown glyph's own box can be off
+        y0, y1 = band if band else (min(c["top"] for c in chars), max(c["bottom"] for c in chars))
+        name = f"img/inl_p{pno + 1}_{int(x0)}_{int(y0)}.jpg"
+        if name not in images:
+            save(eink(render_crop(pdf.pages[pno], (x0, y0, x1, y1), 6.0), gamma=1.2, sharpen=False), name)
+        return (f"<img class='inl' src='{name}' alt='{esc(alt)}' "
+                f"style='height:{(y1 - y0) / body_size:.2f}em'/>")
+
+    global INLINE_IMAGE
+    INLINE_IMAGE = inline_image
 
     for r in all_regions:
         page = pdf.pages[r["page"]]
@@ -1810,6 +1927,7 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
             c["blocks"].append("<h3>Notes</h3>")
             c["blocks"] += [f"<p class='small'>{n}</p>" for n in c["notes"]]
 
+    INLINE_IMAGE = None
     write_epub(out_path, title, chapters, fig_chapters, images)
     return {"chapters": len(chapters), "figures": sum(1 for k in known if k[0] == "figure"),
             "panels": sum(r.get("panels", 0) for r in all_regions),
@@ -1835,6 +1953,7 @@ pre.code{font-family:monospace;font-size:.75em;white-space:pre-wrap;margin:.4em 
 div.eq{text-align:center;margin:.5em 0}
 div.eq img{max-width:100%}
 .eqn{font-size:.85em;margin-left:.4em}
+img.inl{vertical-align:-0.25em}
 a{color:inherit}"""
 
 
