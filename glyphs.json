@@ -6,7 +6,8 @@
   "Glyph List, then 'codes' (font name -> code, only for fonts whose glyphs have no names).",
   "status: confirmed = checked by a person; inferred = guessed from a naming pattern, shown by",
   "--label-glyphs for confirmation; standard = follows from the glyph's own name.",
-  "Combining characters (U+0302 hat, U+0303 tilde, U+20D7 vector arrow) attach to the letter below."
+  "Combining characters (U+0302 hat, U+0303 tilde, U+20D7 vector arrow) attach to the letter below.",
+  "place_by_baseline on a font entry: its glyph boxes are unrelated to the ink, so line grouping uses the glyph's baseline."
  ],
  "fonts": [
   {
@@ -222,6 +223,19 @@
      "status": "confirmed"
     }
    }
+  },
+  {
+   "match": [
+    "LCIRCLE"
+   ],
+   "glyphs": {
+    "a114": {
+     "char": "•",
+     "status": "confirmed"
+    }
+   },
+   "note": "LaTeX picture circle font (itemize bullets). Its glyph boxes sit above the ink, so glyphs are placed by their baseline.",
+   "place_by_baseline": true
   }
  ],
  "names": {
