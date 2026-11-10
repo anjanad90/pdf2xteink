@@ -38,10 +38,10 @@ tables and equations their own e-ink friendly images.
 Python 3 (developed and tested with Python 3.12).
 
 ```
-pip install pdfplumber pillow numpy wordfreq
+pip install pdfplumber pillow numpy wordfreq fonttools
 ```
 
-`wordfreq` is optional. It improves joining of hyphenated line breaks for words
+`fonttools` is optional but recommended: it identifies math symbols that the PDF stores without a Unicode mapping (via standard glyph names and the fonts' built-in encodings; see `glyphs.json`). `wordfreq` is optional. It improves joining of hyphenated line breaks for words
 that appear only once in the paper; without it, only the paper's own vocabulary
 is used and unknown splits keep their hyphen.
 

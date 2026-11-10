@@ -31,6 +31,7 @@ Limits (v0)
 import argparse
 import html
 import io
+import json
 import os
 import re
 import statistics
@@ -64,22 +65,119 @@ SUBSEC_RE = re.compile(r"^[IVX]+\.[A-Z](\.\d+)?\.\s+\S")                        
 REFS_HEAD_RE = re.compile(r"^(References|Bibliography|Literature Cited)$", re.I)
 REF_START_RE = re.compile(r"^\[\d+\]\s")     # "[15] Z. Cao", not a wrapped "[15], [16]. Lotter"
 NUM_REF_RE = re.compile(r"^\d{1,3}\.\s+\S")    # "12. Salomon A: ..." (only inside References)
-# Glyphs without a Unicode mapping arrive as "(cid:N)"; N means different things in
-# different fonts, so each table applies only to fonts whose name contains its key.
-CID_MAPS = {
-    "CMEX": {"(cid:80)": "∑", "(cid:88)": "∑", "(cid:81)": "∏", "(cid:89)": "∏", "(cid:82)": "∫",
-             "(cid:90)": "∫", "(cid:16)": "(", "(cid:17)": ")", "(cid:0)": "(", "(cid:1)": ")",
-             "(cid:2)": "[", "(cid:3)": "]", "(cid:32)": "(", "(cid:33)": ")"},
-    "CMSY": {"(cid:0)": "−", "(cid:1)": "·", "(cid:2)": "×", "(cid:3)": "∗"},
-    "MathematicalPi-Three": {"(cid:1)": "(", "(cid:2)": ")", "(cid:3)": "[", "(cid:4)": "]"},   # AIP journals
-}
+# ---------------------------------------------------------------- glyphs without Unicode
+# Glyphs without a Unicode mapping arrive as "(cid:N)". The code N is renumbered in
+# every subset font, so they are identified by the glyph *name* in the embedded font's
+# encoding and looked up in glyphs.json (see its _doc). Unknown glyphs become UNKNOWN.
+GLYPHS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glyphs.json")
+UNKNOWN = "\ufffd"
+FONT_GLYPH_NAMES = {}          # BaseFont -> {code: glyph name}, for the PDF being converted
+GLYPH_USE = Counter()          # (font, glyph name or #code, char, status) -> uses, for --label-glyphs
+_GLYPH_DB = None
+SIZE_SUFFIX_RE = re.compile(r"(big|Big|bigg|Bigg|bt|ex|text|display|wide|wider|widest|\d)+$")
+
+try:
+    from fontTools import agl as _agl
+except ImportError:            # optional: without it only glyphs.json names are known
+    _agl = None
+
+
+def glyph_db():
+    global _GLYPH_DB
+    if _GLYPH_DB is None:
+        try:
+            with open(GLYPHS_PATH, encoding="utf-8") as f:
+                _GLYPH_DB = json.load(f)
+        except FileNotFoundError:
+            _GLYPH_DB = {"fonts": [], "names": {}, "codes": {}}
+    return _GLYPH_DB
+
+
+def load_font_glyph_names(pdf):
+    """code -> glyph name for every simple font in the PDF (encoding Differences, or the
+    font program's built-in encoding)."""
+    from pdfminer.pdftypes import resolve1
+    FONT_GLYPH_NAMES.clear()
+    for p in pdf.pages:
+        fonts = resolve1(p.page_obj.resources.get("Font", {})) if p.page_obj.resources else {}
+        for ref in (fonts or {}).values():
+            try:
+                f = resolve1(ref)
+                base = str(resolve1(f.get("BaseFont", ""))).strip("/'")
+                if base in FONT_GLYPH_NAMES:
+                    continue
+                FONT_GLYPH_NAMES[base] = font_glyph_names(f, resolve1)
+            except Exception:              # a damaged font dictionary: no names for it
+                continue
+
+
+def font_glyph_names(f, resolve1):
+    names = {}
+    enc = resolve1(f.get("Encoding"))
+    if isinstance(enc, dict) and enc.get("Differences"):
+        code = 0
+        for d in resolve1(enc["Differences"]):
+            if isinstance(d, int):
+                code = d
+            else:
+                names[code] = str(d).strip("/'")
+                code += 1
+    if names:
+        return names
+    fd = resolve1(f.get("FontDescriptor") or {}) or {}
+    if "FontFile" in fd:                   # Type 1: built-in encoding in the cleartext part
+        stream = resolve1(fd["FontFile"])
+        data = stream.get_data()
+        clear = data[:int(resolve1(stream.get("Length1", len(data))))].decode("latin-1", "ignore")
+        names = {int(c): n for c, n in re.findall(r"dup\s+(\d+)\s*/(\S+)\s+put", clear)}
+    elif "FontFile3" in fd:                # CFF: built-in encoding (needs fontTools)
+        try:
+            from fontTools.cffLib import CFFFontSet
+            cff = CFFFontSet()
+            cff.decompile(io.BytesIO(resolve1(fd["FontFile3"]).get_data()), None)
+            top = cff[cff.fontNames[0]]
+            if isinstance(getattr(top, "Encoding", None), list):
+                names = {i: n for i, n in enumerate(top.Encoding) if n != ".notdef"}
+        except Exception:
+            pass
+    return names
+
+
+def glyph_entry(fontname, code):
+    """(char or None, status, key) for glyph `code` of font `fontname`."""
+    db = glyph_db()
+    short = short_font(fontname)
+    name = FONT_GLYPH_NAMES.get(fontname, {}).get(code)
+    if name:
+        for fam in db["fonts"]:
+            if any(m in short for m in fam["match"]) and name in fam["glyphs"]:
+                e = fam["glyphs"][name]
+                return e["char"], e["status"], name
+        base = SIZE_SUFFIX_RE.sub("", name)
+        for n in (name, base):
+            if n in db["names"]:
+                return db["names"][n]["char"], db["names"][n]["status"], name
+        if _agl:
+            for n in (name, base):
+                u = _agl.toUnicode(n)
+                if u and u != n and len(u) == 1:
+                    return u, "standard", name
+        return None, "unknown", name
+    e = db["codes"].get(short, {}).get(str(code))
+    if e:
+        return e["char"], e["status"], f"#{code}"
+    return None, "unknown", f"#{code}"
 
 
 def cid_text(t, fontname):
-    for key, table in CID_MAPS.items():
-        if key in fontname:
-            return table.get(t, "?")
-    return "?"
+    """Text for a "(cid:N)" glyph: its mapping from glyphs.json, or UNKNOWN."""
+    try:
+        code = int(t[5:-1])
+    except ValueError:
+        return UNKNOWN
+    ch, status, key = glyph_entry(fontname, code)
+    GLYPH_USE[(short_font(fontname), key, ch or "", status)] += 1
+    return ch or UNKNOWN
 LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi",
              "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"}
 
@@ -425,6 +523,7 @@ def analyse(pdf):
         for c in page_chars(p):
             sizes[round(c["size"], 1)] += 1
     body_size = sizes.most_common(1)[0][0]
+    load_font_glyph_names(pdf)               # (cid:N) glyphs are looked up by glyph name
     gutter = find_gutter(pdf, body_size)
 
     pages = []
@@ -1203,6 +1302,7 @@ def esc(s):
 
 def words_to_html(words):
     out, cur, curfmt = [], [], None
+    words = [dict(w, text=w["text"].replace(UNKNOWN, "?")) for w in words]
     for w in words:
         fmt = (w["bold"], w["italic"] and not w["bold"], w["script"]) if w["text"] != " " else curfmt
         if fmt != curfmt and cur:

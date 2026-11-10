@@ -1,0 +1,338 @@
+{
+ "_doc": [
+  "Glyphs that PDFs carry without a Unicode mapping (they arrive as '(cid:N)').",
+  "Lookup order: 'fonts' (by glyph name, for fonts whose name contains a 'match' string), then 'names'",
+  "(glyph names valid in any font; size suffixes like Big/display are stripped first), then the Adobe",
+  "Glyph List, then 'codes' (font name -> code, only for fonts whose glyphs have no names).",
+  "status: confirmed = checked by a person; inferred = guessed from a naming pattern, shown by",
+  "--label-glyphs for confirmation; standard = follows from the glyph's own name.",
+  "Combining characters (U+0302 hat, U+0303 tilde, U+20D7 vector arrow) attach to the letter below."
+ ],
+ "fonts": [
+  {
+   "match": [
+    "MathematicalPi",
+    "MathPi",
+    "CommPi"
+   ],
+   "note": "Linotype Mathematical Pi family (AIP, Elsevier). Hnnnn names are shared across the family; Greek lowercase runs alphabetically from H9251.",
+   "glyphs": {
+    "H5129": {
+     "char": "ℓ",
+     "status": "confirmed"
+    },
+    "H6023": {
+     "char": "⃗",
+     "status": "confirmed"
+    },
+    "H9004": {
+     "char": "Δ",
+     "status": "confirmed"
+    },
+    "H9251": {
+     "char": "α",
+     "status": "inferred"
+    },
+    "H9252": {
+     "char": "β",
+     "status": "confirmed"
+    },
+    "H9253": {
+     "char": "γ",
+     "status": "confirmed"
+    },
+    "H9254": {
+     "char": "δ",
+     "status": "confirmed"
+    },
+    "H9255": {
+     "char": "ε",
+     "status": "inferred"
+    },
+    "H9256": {
+     "char": "ζ",
+     "status": "inferred"
+    },
+    "H9257": {
+     "char": "η",
+     "status": "inferred"
+    },
+    "H9258": {
+     "char": "θ",
+     "status": "confirmed"
+    },
+    "H9259": {
+     "char": "ι",
+     "status": "inferred"
+    },
+    "H9260": {
+     "char": "κ",
+     "status": "inferred"
+    },
+    "H9261": {
+     "char": "λ",
+     "status": "inferred"
+    },
+    "H9262": {
+     "char": "μ",
+     "status": "inferred"
+    },
+    "H9263": {
+     "char": "ν",
+     "status": "inferred"
+    },
+    "H9264": {
+     "char": "ξ",
+     "status": "inferred"
+    },
+    "H9265": {
+     "char": "ο",
+     "status": "inferred"
+    },
+    "H9266": {
+     "char": "π",
+     "status": "inferred"
+    },
+    "H9267": {
+     "char": "ρ",
+     "status": "inferred"
+    },
+    "H9268": {
+     "char": "σ",
+     "status": "confirmed"
+    },
+    "H9269": {
+     "char": "τ",
+     "status": "inferred"
+    },
+    "H9270": {
+     "char": "υ",
+     "status": "inferred"
+    },
+    "H9271": {
+     "char": "φ",
+     "status": "inferred"
+    },
+    "H9272": {
+     "char": "χ",
+     "status": "inferred"
+    },
+    "H9273": {
+     "char": "ψ",
+     "status": "inferred"
+    },
+    "H9274": {
+     "char": "ω",
+     "status": "inferred"
+    },
+    "H9280": {
+     "char": "ϵ",
+     "status": "confirmed"
+    },
+    "H11003": {
+     "char": "×",
+     "status": "confirmed"
+    },
+    "H11005": {
+     "char": "=",
+     "status": "confirmed"
+    },
+    "H11009": {
+     "char": "∞",
+     "status": "confirmed"
+    },
+    "H11021": {
+     "char": "<",
+     "status": "confirmed"
+    },
+    "H11022": {
+     "char": ">",
+     "status": "confirmed"
+    },
+    "H11032": {
+     "char": "′",
+     "status": "confirmed"
+    },
+    "H11271": {
+     "char": "≫",
+     "status": "confirmed"
+    },
+    "H11509": {
+     "char": "∂",
+     "status": "confirmed"
+    },
+    "H11569": {
+     "char": "∗",
+     "status": "confirmed"
+    },
+    "H11612": {
+     "char": "∇",
+     "status": "confirmed"
+    },
+    "H20648": {
+     "char": "‖",
+     "status": "confirmed"
+    },
+    "H20841": {
+     "char": "|",
+     "status": "confirmed"
+    },
+    "H20849": {
+     "char": "(",
+     "status": "confirmed"
+    },
+    "H20850": {
+     "char": ")",
+     "status": "confirmed"
+    },
+    "H20851": {
+     "char": "[",
+     "status": "confirmed"
+    },
+    "H20852": {
+     "char": "]",
+     "status": "confirmed"
+    },
+    "H20858": {
+     "char": "∑",
+     "status": "confirmed"
+    },
+    "H20881": {
+     "char": "√",
+     "status": "confirmed"
+    },
+    "H20885": {
+     "char": "∫",
+     "status": "confirmed"
+    },
+    "H20902": {
+     "char": "{",
+     "status": "confirmed"
+    },
+    "H20903": {
+     "char": "}",
+     "status": "confirmed"
+    },
+    "H33355": {
+     "char": "⩽",
+     "status": "confirmed"
+    },
+    "H33356": {
+     "char": "⩾",
+     "status": "confirmed"
+    }
+   }
+  }
+ ],
+ "names": {
+  "hat": {
+   "char": "̂",
+   "status": "standard"
+  },
+  "hatwide": {
+   "char": "̂",
+   "status": "standard"
+  },
+  "tilde": {
+   "char": "̃",
+   "status": "standard"
+  },
+  "tildewide": {
+   "char": "̃",
+   "status": "standard"
+  },
+  "vector": {
+   "char": "⃗",
+   "status": "standard"
+  },
+  "angbracketleft": {
+   "char": "⟨",
+   "status": "standard"
+  },
+  "angbracketright": {
+   "char": "⟩",
+   "status": "standard"
+  },
+  "bardbl": {
+   "char": "‖",
+   "status": "standard"
+  },
+  "floorleft": {
+   "char": "⌊",
+   "status": "standard"
+  },
+  "floorright": {
+   "char": "⌋",
+   "status": "standard"
+  },
+  "ceilingleft": {
+   "char": "⌈",
+   "status": "standard"
+  },
+  "ceilingright": {
+   "char": "⌉",
+   "status": "standard"
+  },
+  "mapsto": {
+   "char": "↦",
+   "status": "standard"
+  },
+  "circledot": {
+   "char": "⊙",
+   "status": "standard"
+  },
+  "circlecopyrt": {
+   "char": "©",
+   "status": "standard"
+  },
+  "check": {
+   "char": "✓",
+   "status": "standard"
+  },
+  "lscript": {
+   "char": "ℓ",
+   "status": "standard"
+  },
+  "epsilon1": {
+   "char": "ε",
+   "status": "standard"
+  },
+  "radical": {
+   "char": "√",
+   "status": "standard"
+  },
+  "radicalbt": {
+   "char": "√",
+   "status": "standard"
+  },
+  "openbullet": {
+   "char": "◦",
+   "status": "standard"
+  },
+  "asteriskmath": {
+   "char": "∗",
+   "status": "standard"
+  },
+  "similar": {
+   "char": "∼",
+   "status": "standard"
+  },
+  "lessequal": {
+   "char": "≤",
+   "status": "standard"
+  },
+  "greaterequal": {
+   "char": "≥",
+   "status": "standard"
+  },
+  "arrowright": {
+   "char": "→",
+   "status": "standard"
+  },
+  "arrowleft": {
+   "char": "←",
+   "status": "standard"
+  }
+ },
+ "codes": {}
+}
