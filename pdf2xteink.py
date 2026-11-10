@@ -49,7 +49,8 @@ from PIL import Image, ImageFilter, ImageOps
 SCREEN_W, SCREEN_H = 480, 800        # X4 Pro portrait, pixels
 PT_PER_IN = 72
 MATH_FONT_HINTS = ("CMMI", "CMSY", "CMEX", "CMR", "CMBX", "MSBM", "MSAM",
-                   "CambriaMath", "Math", "Symbol", "STIX", "rsfs", "EUSM", "EUFM")
+                   "CambriaMath", "Math", "Symbol", "STIX", "rsfs", "EUSM", "EUFM",
+                   "MTMI", "MTSY", "MTEX")                     # MathTime (Medical Physics)
 BOLD_HINTS = ("Bold", "Medi", "Semibold", "Black", "Heavy", "CMBX", "SFBX", "-B")
 ITALIC_HINTS = ("Ital", "Oblique", "-It", "CMTI")
 MONO_HINTS = ("Courier", "Mono", "CMTT", "SFTT", "Inconsolata", "Consolas", "Menlo", "LMTypewriter", "Typewriter")
@@ -59,6 +60,7 @@ EQNUM_RE = re.compile(r"\((\d+[a-z]?)\)\s*$")
 HEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+){0,3})\.?\s+\S")
 ROMAN_HEAD_RE = re.compile(r"^[IVX]+\.\s+[A-Z][A-Z0-9 ,:;&()\-–—]+$")   # IEEE "III. EXPERIMENTAL RESULTS"
 LETTER_HEAD_RE = re.compile(r"^[A-H]\.\s+[A-Z]")                                 # IEEE "B. Graph Construction"
+SUBSEC_RE = re.compile(r"^[IVX]+\.[A-Z](\.\d+)?\.\s+\S")                          # Med. Phys. "II.A. Filtered ..."
 REFS_HEAD_RE = re.compile(r"^(References|Bibliography|Literature Cited)$", re.I)
 REF_START_RE = re.compile(r"^\[\d+\]\s")     # "[15] Z. Cao", not a wrapped "[15], [16]. Lotter"
 NUM_REF_RE = re.compile(r"^\d{1,3}\.\s+\S")    # "12. Salomon A: ..." (only inside References)
@@ -203,6 +205,31 @@ class Line:
             return 0.0
         return sum(is_math_font(c["fontname"]) and font_family(c["fontname"]) != body_family
                    for c in nonspace) / len(nonspace)
+
+    def sup_number(self):
+        """Number of a reference entry that starts with a raised small number glued to
+        the first author ("14P. Gilbert"), or None."""
+        cs = [c for c in self.all_chars() if c["text"].strip()]
+        if not cs:
+            return None
+        big = statistics.median(c["size"] for c in cs)
+        i = 0
+        while i < len(cs) and cs[i]["text"].isdigit() and cs[i]["size"] < 0.8 * big:
+            i += 1
+        if 0 < i < len(cs) and i <= 3 and cs[i]["text"].isupper() and cs[i]["x0"] - cs[i - 1]["x1"] < 1.0:
+            return int("".join(c["text"] for c in cs[:i]))
+        return None
+
+    def set_off_number(self):
+        """An equation number "(n)" at the column's right edge, after a wide gap."""
+        if not EQNUM_RE.search(self.text):
+            return False
+        cs = self.all_chars()
+        opens = [k for k, c in enumerate(cs) if c["text"] == "("]
+        if not opens or opens[-1] == 0:
+            return False
+        k = opens[-1]
+        return cs[k]["x0"] > self.cr - 35 and cs[k]["x0"] - cs[k - 1]["x1"] > 2 * self.size()
 
     def plain_word_run(self, body_family=None):
         """Longest run of consecutive ordinary words (letters only, not in a math font):
@@ -431,6 +458,18 @@ def analyse(pdf):
 
     # classify lines
     refs_at = None                       # (page, column side, top) of the References heading
+    # journals without a References heading (Medical Physics): the list is a run of
+    # entries numbered 1, 2, 3, ... with raised numbers glued to the first author
+    if not any(REFS_HEAD_RE.match(ln.text) for pg in pages for ln in pg["lines"]):
+        seq = sorted(((ln.page, side(ln.x0, ln.x1, gutter), ln.top, ln) for pg in pages for ln in pg["lines"]
+                      if ln.kind != "header" and ln.sup_number() is not None), key=lambda t: t[:3])
+        nums = [t[3].sup_number() for t in seq]
+        for i, n in enumerate(nums):
+            if n == 1 and nums[i + 1:i + 5] == [2, 3, 4, 5]:
+                first = seq[i][3]
+                first.refs_start = True
+                refs_at = (first.page, seq[i][1], first.top - 1)
+                break
     for pg in pages:
         for ln in pg["lines"]:
             ln.cont = []                 # continuation lines of a two-line heading
@@ -444,7 +483,8 @@ def analyse(pdf):
             mf = ln.math_fraction(body_family)
             nchar = len(t.replace(" ", ""))
             if ((mf >= 0.45 and (indented or EQNUM_RE.search(t))) or (mf >= 0.85 and nchar >= 12) or
-                    (EQNUM_RE.search(t) and indented and mf > 0.15)) and ln.plain_word_run(body_family) < 3:
+                    (EQNUM_RE.search(t) and indented and mf > 0.15) or ln.set_off_number()) and \
+                    ln.plain_word_run(body_family) < 3:
                 ln.kind = "math"
             elif CAPTION_RE.match(t) and 0.7 * body_size <= s < body_size + 1.0:
                 ln.kind = "caption"          # captions are often set smaller than body text
@@ -462,6 +502,10 @@ def analyse(pdf):
                 ln.kind, ln.level = "heading", 1          # unnumbered "References" in any style
                 if refs_at is None:
                     refs_at = (ln.page, side(ln.x0, ln.x1, pg["gutter"]), ln.top)
+            elif (s >= body_size - 1.5 and len(t) < 90 and SUBSEC_RE.match(t)
+                  and (ln.bold_fraction() > 0.6 or styled(ln))):
+                ln.kind = "heading"                       # Med. Phys. "II.A." (and "II.A.1.")
+                ln.level = 3 if SUBSEC_RE.match(t).group(1) else 2
             elif s >= body_size - 1.0 and len(t) < 90 and ROMAN_HEAD_RE.match(t):
                 ln.kind, ln.level = "heading", 1          # IEEE section, small caps, not bold
             elif (s >= body_size - 1.0 and len(t) < 70 and LETTER_HEAD_RE.match(t)
@@ -514,7 +558,10 @@ def analyse(pdf):
                 if o.kind == "heading" and (HEADING_NUM_RE.match(o.text) or ROMAN_HEAD_RE.match(o.text)
                                             or LETTER_HEAD_RE.match(o.text)):
                     continue                 # the next heading, not a continuation
-                runs_on = last.text.endswith("-") or last.x1 > ln.cr - 0.15 * (ln.cr - ln.cl)
+                # runs on: trailing hyphen, a line to the column edge, or an all-caps
+                # section title continued in caps ("II. SYSTEM MODEL AND IMAGE" / "RECONSTRUCTION")
+                runs_on = last.text.endswith("-") or last.x1 > ln.cr - 0.15 * (ln.cr - ln.cl) \
+                    or bool(ROMAN_HEAD_RE.match(ln.text) and o.text.isupper())
                 if (0 <= o.top - last.bottom < 0.5 * ln.size() and runs_on
                         and abs(o.size() - ln.size()) < 0.6
                         and abs(o.bold_fraction() - ln.bold_fraction()) < 0.2
@@ -1337,17 +1384,18 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
     front_notes = []       # page-1 footnotes (received dates, affiliations, licence)
     mark_front_notes(pages[0], body_size)
 
-    def ref_start(text):
-        """A reference entry starts here: "[12] ..." anywhere, or "12. ..." inside the
-        References chapter (journals that number their reference list)."""
-        if REF_START_RE.match(text):
+    def ref_start(l):
+        """A reference entry starts here: "[12] ..." anywhere, or "12. ..." / a raised
+        "12" glued to the author inside the References chapter."""
+        if REF_START_RE.match(l.text):
             return True
-        return bool(NUM_REF_RE.match(text)) and bool(re.match(r"(?i)(references|bibliography)", ch["title"]))
+        in_refs = bool(re.match(r"(?i)(references|bibliography)", ch["title"]))
+        return in_refs and (bool(NUM_REF_RE.match(l.text)) or l.sup_number() is not None)
 
     def flush():
         nonlocal para, ch
         if para:
-            is_ref = ref_start(para[0].text)
+            is_ref = ref_start(para[0])
             if is_ref:
                 ch["refs"] += 1
             elif ch["refs"] >= 3 and re.match(r"(?i)(references|bibliography)", ch["title"]) \
@@ -1442,11 +1490,16 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
             if l.kind == "note":
                 front_notes.append(l)
                 continue
+            if getattr(l, "refs_start", False):
+                flush()                     # reference list without a heading
+                ch = new_chapter("References")
+                ch["blocks"].append("<h1>References</h1>")
+                last_line = None
             if l.kind == "other":
                 # footnotes: small text below the last body line of the page
                 if l.size() < 0.95 * body_size and l.top > last_flow_bottom and len(l.text) > 3:
                     ch["notes"].append(join_lines_html([l], body_size))
-                elif ref_start(l.text) and re.match(r"(?i)(references|bibliography)", ch["title"]):
+                elif ref_start(l) and re.match(r"(?i)(references|bibliography)", ch["title"]):
                     flush()                 # a reference entry starts here
                     para.append(l)
                     last_line = l
@@ -1469,7 +1522,7 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
                     new_para = True
                 elif prev_short and re.search(r"[.:?!]\W*$", last_line.text):
                     new_para = True
-                elif ref_start(l.text):
+                elif ref_start(l):
                     new_para = True
             if new_para:
                 flush()
