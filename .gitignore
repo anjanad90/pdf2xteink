@@ -1,0 +1,6 @@
+test_papers/
+out/
+debug*/
+*.pdf
+*.epub
+__pycache__/

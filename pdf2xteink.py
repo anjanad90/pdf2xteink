@@ -1,0 +1,938 @@
+"""
+pdf2xteink: convert a research-paper PDF into an EPUB that reads well on a
+small e-ink reader (Xteink X4 Pro, 480 x 800 portrait).
+
+What it does
+  - Rebuilds the text as reflowable paragraphs, split into chapters at the
+    paper's top-level sections (subsections become headings in the chapter).
+  - Crops every figure and table from the PDF as an image, turns it into an
+    e-ink friendly grayscale image, and gives each one its own chapter so the
+    table of contents can jump to it. Large figures get a rotated full view
+    plus screen-sized zoomed tiles.
+  - Crops display equations (the numbered ones) as images, so the math is not
+    garbled by text extraction.
+  - Leaves a short "see Figure N" marker in the text where each figure was.
+
+Usage
+  pip install pdfplumber pillow numpy
+  python pdf2xteink.py paper.pdf                 # writes paper.epub next to it
+  python pdf2xteink.py paper.pdf -o out.epub --zoom 1.5 --debug-dir debug/
+
+Limits (v0)
+  - Tuned for single-column papers (arXiv/LaTeX style). Two-column papers get a
+    simple left-then-right column order per page.
+  - Inline math in sentences is extracted as text, so it can look rough.
+  - Figure/table detection relies on captions starting with "Figure N" /
+    "Table N". Uncaptioned graphics stay out of the text but are not exported.
+"""
+
+import argparse
+import html
+import io
+import math
+import os
+import re
+import statistics
+import uuid
+import zipfile
+from collections import Counter
+from datetime import datetime, timezone
+
+import numpy as np
+import pdfplumber
+from PIL import Image, ImageFilter, ImageOps
+
+# ---------------------------------------------------------------- settings
+SCREEN_W, SCREEN_H = 480, 800        # X4 Pro portrait, pixels
+DEVICE_PPI = 220                      # X4 Pro panel density
+PT_PER_IN = 72
+MATH_FONT_HINTS = ("CMMI", "CMSY", "CMEX", "CMR", "CMBX", "MSBM", "MSAM",
+                   "CambriaMath", "Math", "Symbol", "STIX", "rsfs", "EUSM", "EUFM")
+BOLD_HINTS = ("Bold", "Medi", "Semibold", "Black", "Heavy", "CMBX", "-B")
+ITALIC_HINTS = ("Ital", "Oblique", "-It", "CMTI")
+CAPTION_RE = re.compile(r"^(Figure|Fig\.|Table|Tab\.)\s*(\d+)\s*[:.]", re.I)
+EQNUM_RE = re.compile(r"\((\d+[a-z]?)\)\s*$")
+HEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+){0,3})\.?\s+\S")
+REF_START_RE = re.compile(r"^\[\d+\]")
+CID_MAP = {"(cid:80)": "∑", "(cid:88)": "∑", "(cid:81)": "∏", "(cid:89)": "∏", "(cid:82)": "∫",
+           "(cid:90)": "∫", "(cid:16)": "(", "(cid:17)": ")", "(cid:0)": "(", "(cid:1)": ")",
+           "(cid:2)": "[", "(cid:3)": "]", "(cid:32)": "(", "(cid:33)": ")"}
+LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi",
+             "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"}
+
+
+def short_font(name):
+    return name.split("+")[-1]
+
+
+def is_math_font(name):
+    n = short_font(name)
+    return any(h in n for h in MATH_FONT_HINTS)
+
+
+def is_bold(name):
+    n = short_font(name)
+    return any(h in n for h in BOLD_HINTS)
+
+
+def is_italic(name):
+    n = short_font(name)
+    return any(h in n for h in ITALIC_HINTS)
+
+
+# ---------------------------------------------------------------- lines
+class Line:
+    """One visual line of text: main-size chars plus attached sub/superscripts."""
+
+    def __init__(self, chars, page_no):
+        self.chars = chars
+        self.page = page_no
+        self.x0 = min(c["x0"] for c in chars)
+        self.x1 = max(c["x1"] for c in chars)
+        self.top = min(c["top"] for c in chars)
+        self.bottom = max(c["bottom"] for c in chars)
+        self.kind = "other"          # body | heading | caption | math | header | other
+        self.level = 0
+        self.small = []              # attached small chars
+
+    @property
+    def text(self):
+        return "".join(w["text"] for w in self.words()).strip()
+
+    def all_chars(self):
+        return sorted(self.chars + self.small, key=lambda c: c["x0"])
+
+    def words(self, body_size=10.0):
+        """Return list of dicts {text, bold, italic, script} with spaces as separate items."""
+        out = []
+        chars = self.all_chars()
+        if not chars:
+            return out
+        # baseline estimated from main-size chars
+        main = self.chars
+        base_top = statistics.median(c["top"] for c in main)
+        base_bot = statistics.median(c["bottom"] for c in main)
+        mid = (base_top + base_bot) / 2
+        prev = None
+        for c in chars:
+            t = LIGATURES.get(c["text"], c["text"])
+            if t.startswith("(cid:"):
+                t = CID_MAP.get(t, "?")
+            if prev is not None:
+                gap = c["x0"] - prev["x1"]
+                if gap > 0.1 * max(prev["size"], c["size"]) + 0.2:
+                    out.append({"text": " ", "bold": False, "italic": False, "script": ""})
+            script = ""
+            if c in self.small or c["size"] < 0.85 * body_size:
+                cmid = (c["top"] + c["bottom"]) / 2
+                if cmid < mid - 1.0:
+                    script = "sup"
+                elif cmid > mid + 1.0:
+                    script = "sub"
+            out.append({"text": t, "bold": is_bold(c["fontname"]),
+                        "italic": is_italic(c["fontname"]), "script": script, "x": c["x0"]})
+            prev = c
+        # stacked scripts (x_v^(i)) arrive interleaved by x; emit subscript run, then superscript run
+        res, i = [], 0
+        while i < len(out):
+            if out[i]["script"]:
+                j = i
+                while j < len(out) and out[j]["script"]:
+                    j += 1
+                run = out[i:j]
+                res += [w for w in run if w["script"] == "sub"] + [w for w in run if w["script"] == "sup"]
+                i = j
+            else:
+                res.append(out[i])
+                i += 1
+        return res
+
+    def max_word_gap(self):
+        cs = self.all_chars()
+        gaps = [b["x0"] - a["x1"] for a, b in zip(cs, cs[1:])]
+        return max(gaps) if gaps else 0.0
+
+    def math_fraction(self):
+        cs = self.all_chars()
+        nonspace = [c for c in cs if c["text"].strip()]
+        if not nonspace:
+            return 0.0
+        return sum(is_math_font(c["fontname"]) for c in nonspace) / len(nonspace)
+
+    def bold_fraction(self):
+        cs = [c for c in self.chars if c["text"].strip()]
+        return sum(is_bold(c["fontname"]) for c in cs) / max(1, len(cs))
+
+    def size(self):
+        return statistics.median(c["size"] for c in self.chars)
+
+
+def build_lines(page, page_no, body_size):
+    """Group chars into visual lines; small chars attach to the nearest main line."""
+    chars = [c for c in page.chars if c.get("upright", True) and c["text"] != ""]
+    big = [c for c in chars if c["size"] >= 0.88 * body_size]
+    small = [c for c in chars if c["size"] < 0.88 * body_size]
+
+    # cluster main chars by vertical centre
+    big.sort(key=lambda c: ((c["top"] + c["bottom"]) / 2, c["x0"]))
+    rows = []
+    for c in big:
+        cy = (c["top"] + c["bottom"]) / 2
+        for r in rows:
+            if abs(r["cy"] - cy) <= 0.35 * c["size"]:
+                r["chars"].append(c)
+                r["cy"] = statistics.median((d["top"] + d["bottom"]) / 2 for d in r["chars"])
+                break
+        else:
+            rows.append({"cy": cy, "chars": [c]})
+    lines = [Line(r["chars"], page_no) for r in rows]
+
+    # small chars: attach to a main line if they sit inside/next to it, else own lines
+    orphan = []
+    for c in small:
+        cy = (c["top"] + c["bottom"]) / 2
+        best, bestd = None, 1e9
+        for ln in lines:
+            if ln.top - 4.5 <= cy <= ln.bottom + 4.5 and ln.x0 - 4 <= c["x0"] <= ln.x1 + 30:
+                d = abs(cy - (ln.top + ln.bottom) / 2)
+                if d < bestd:
+                    best, bestd = ln, d
+        if best is not None and best.size() >= 0.88 * body_size:
+            best.small.append(c)
+        else:
+            orphan.append(c)
+    # orphan small chars form their own lines (figure labels, tables, footnotes)
+    orphan.sort(key=lambda c: ((c["top"] + c["bottom"]) / 2, c["x0"]))
+    srows = []
+    for c in orphan:
+        cy = (c["top"] + c["bottom"]) / 2
+        for r in srows:
+            if abs(r["cy"] - cy) <= 0.4 * c["size"]:
+                r["chars"].append(c)
+                break
+        else:
+            srows.append({"cy": cy, "chars": [c]})
+    lines += [Line(r["chars"], page_no) for r in srows]
+    for ln in lines:
+        ln.top = min(c["top"] for c in ln.chars + ln.small)
+        ln.bottom = max(c["bottom"] for c in ln.chars + ln.small)
+        ln.x0 = min(c["x0"] for c in ln.chars + ln.small)
+        ln.x1 = max(c["x1"] for c in ln.chars + ln.small)
+    lines.sort(key=lambda l: (round(l.top), l.x0))
+    return lines
+
+
+# ---------------------------------------------------------------- analysis
+def norm_header(t):
+    return re.sub(r"\d+", "#", t.lower().replace(" ", ""))
+
+
+def analyse(pdf):
+    sizes = Counter()
+    for p in pdf.pages:
+        for c in p.chars:
+            sizes[round(c["size"], 1)] += 1
+    body_size = sizes.most_common(1)[0][0]
+
+    pages = []
+    for i, p in enumerate(pdf.pages):
+        pages.append({"page": p, "lines": build_lines(p, i, body_size),
+                      "w": float(p.width), "h": float(p.height)})
+
+    # text block margins from main-size, wide lines
+    xs0, xs1 = [], []
+    for pg in pages:
+        for ln in pg["lines"]:
+            if abs(ln.size() - body_size) < 0.6 and (ln.x1 - ln.x0) > 0.4 * pg["w"]:
+                xs0.append(ln.x0)
+                xs1.append(ln.x1)
+    left = statistics.median(xs0) if xs0 else 72.0
+    right = statistics.median(xs1) if xs1 else pages[0]["w"] - 72
+    text_w = right - left
+
+    # running headers/footers: same text near top/bottom on many pages
+    hdr = Counter()
+    for pg in pages:
+        for ln in pg["lines"]:
+            if ln.top < 0.09 * pg["h"] or ln.bottom > 0.93 * pg["h"]:
+                hdr[norm_header(ln.text)] += 1
+    repeat = {k for k, v in hdr.items() if v >= max(3, 0.4 * len(pages))}
+    for pg in pages:
+        for ln in pg["lines"]:
+            near_edge = ln.top < 0.09 * pg["h"] or ln.bottom > 0.93 * pg["h"]
+            if near_edge and (norm_header(ln.text) in repeat or re.fullmatch(r"\d{1,3}", ln.text)):
+                ln.kind = "header"
+
+    # classify lines
+    for pg in pages:
+        for ln in pg["lines"]:
+            if ln.kind == "header":
+                continue
+            s = ln.size()
+            width = ln.x1 - ln.x0
+            t = ln.text
+            indented = ln.x0 > left + 0.08 * text_w
+            mf = ln.math_fraction()
+            nchar = len(t.replace(" ", ""))
+            if (mf >= 0.45 and (indented or EQNUM_RE.search(t))) or (mf >= 0.85 and nchar >= 12) or \
+                    (EQNUM_RE.search(t) and indented and ln.math_fraction() > 0.15):
+                ln.kind = "math"
+            elif CAPTION_RE.match(t) and abs(s - body_size) < 1.0:
+                ln.kind = "caption"
+            elif (s >= body_size - 0.5 and ln.bold_fraction() > 0.8 and len(t) < 90
+                  and (HEADING_NUM_RE.match(t) or s > body_size + 1.2)):
+                ln.kind = "heading"
+                m = HEADING_NUM_RE.match(t)
+                if s > body_size + 1.2:
+                    ln.level = 1
+                elif m:
+                    ln.level = min(3, m.group(1).count(".") + 1)
+                else:
+                    ln.level = 2
+            elif abs(s - body_size) < 0.8 and ln.max_word_gap() < 1.3 * body_size:
+                ln.kind = "body" if width > 0.5 * text_w else "body?"
+            else:
+                ln.kind = "other"
+        # short body-size lines count as body if they sit next to a full body line
+        lines = pg["lines"]
+        for i, ln in enumerate(lines):
+            if ln.kind != "body?":
+                continue
+            near = [o for o in lines if o is not ln and o.kind == "body"
+                    and (abs(o.top - ln.bottom) < 1.6 * body_size or abs(ln.top - o.bottom) < 1.6 * body_size)]
+            ln.kind = "body" if near else "other"
+    return pages, body_size, left, right
+
+
+# ---------------------------------------------------------------- regions
+def find_regions(pg, body_size, left, right):
+    """Figures/tables (from captions) and display equations on one page."""
+    lines = pg["lines"]
+    regions = []
+    used = set()
+    flow = [l for l in lines if l.kind in ("body", "heading")]
+
+    # caption blocks
+    for i, ln in enumerate(lines):
+        if ln.kind != "caption" or id(ln) in used:
+            continue
+        m = CAPTION_RE.match(ln.text)
+        kind = "table" if m.group(1).lower().startswith("tab") else "figure"
+        num = m.group(2)
+        block = [ln]
+        last = ln
+        for nxt in lines[i + 1:]:
+            if nxt.kind in ("body", "body?") and nxt.top - last.bottom < 0.6 * body_size \
+                    and abs(nxt.size() - body_size) < 0.8:
+                block.append(nxt)
+                last = nxt
+            elif nxt.top > last.bottom + 0.6 * body_size:
+                break
+        for b in block:
+            b.kind = "caption"
+            used.add(id(b))
+        cap_top = min(b.top for b in block)
+        cap_bot = max(b.bottom for b in block)
+        others = [l for l in lines if l.kind in ("caption",) and l.top > cap_bot + 1]
+        flow_below = [l for l in flow if l.top > cap_bot + 1 and id(l) not in used]
+        flow_above = [l for l in flow if l.bottom < cap_top - 1 and id(l) not in used]
+        hdr_bottom = max([l.bottom for l in lines if l.kind == "header" and l.top < pg["h"] / 2],
+                         default=0.05 * pg["h"])
+        ftr_top = min([l.top for l in lines if l.kind == "header" and l.top > pg["h"] / 2],
+                      default=0.95 * pg["h"])
+        if kind == "figure":
+            y0 = max([l.bottom for l in flow_above] + [hdr_bottom]) + 2
+            caps_above = [l.bottom for l in lines if l.kind == "caption" and l.bottom < cap_top - 1
+                          and id(l) not in {id(b) for b in block}]
+            if caps_above:
+                y0 = max(y0, max(caps_above) + 2)
+            y1 = cap_top - 1
+        else:
+            y0 = cap_bot + 1
+            stops = [l.top for l in flow_below] + [l.top for l in others] + [ftr_top]
+            y1 = min(stops) - 1
+        region = {"kind": kind, "num": num, "caption_lines": block,
+                  "bbox": (left - 6, y0, right + 6, y1), "top": y0 if kind == "table" else y0,
+                  "anchor_y": cap_top, "page": pg["page"].page_number - 1}
+        if y1 - y0 > 12:
+            regions.append(region)
+        else:
+            region["bbox"] = None
+            regions.append(region)
+
+    # anything inside a figure/table box belongs to that box, not the text
+    def inside(l):
+        for r in regions:
+            if r["bbox"] is None:
+                continue
+            x0, y0, x1, y1 = r["bbox"]
+            cy = (l.top + l.bottom) / 2
+            if y0 - 1 <= cy <= y1 + 1:
+                return True
+        return False
+    for l in lines:
+        if l.kind in ("math", "other", "body", "body?") and inside(l):
+            l.kind = "infig"
+
+    # display equations: group consecutive math lines
+    math_lines = sorted([l for l in lines if l.kind == "math"], key=lambda l: l.top)
+    groups = []
+    for ln in math_lines:
+        if groups and ln.top - groups[-1][-1].bottom < 0.9 * body_size:
+            groups[-1].append(ln)
+        else:
+            groups.append([ln])
+    for g in groups:
+        y0 = min(l.top for l in g)
+        y1 = max(l.bottom for l in g)
+        # absorb small orphan lines inside/adjacent to the equation band
+        gx0, gx1 = min(l.x0 for l in g), max(l.x1 for l in g)
+        for l in lines:
+            if l.kind in ("other", "body?") and l.top >= y0 - 0.8 * body_size \
+                    and l.bottom <= y1 + 0.8 * body_size and l.x0 >= gx0 - 20 and l.x1 <= gx1 + 20:
+                l.kind = "math"
+                g.append(l)
+                y0, y1 = min(y0, l.top), max(y1, l.bottom)
+        num = None
+        x1 = max(l.x1 for l in g)
+        for l in g:
+            m = EQNUM_RE.search(l.text)
+            if m and l.x1 > right - 30:
+                num = m.group(1)
+                # crop before the equation number
+                ccs = sorted(l.all_chars(), key=lambda c: c["x0"])
+                paren = [c for c in ccs if c["text"] == "(" and c["x0"] > right - 40]
+                if paren:
+                    x1 = max([c["x1"] for c in ccs if c["x0"] < paren[-1]["x0"] - 2] +
+                             [o.x1 for o in g if o is not l])
+        x0 = min(l.x0 for l in g)
+        blank = [(l.x0, l.top, l.x1, l.bottom) for l in lines
+                 if l.kind in ("body", "heading", "caption") and l.bottom > y0 - 4 and l.top < y1 + 4]
+        regions.append({"kind": "equation", "num": num, "bbox": (x0 - 3, y0 - 2, x1 + 3, y1 + 2),
+                        "blank": blank,
+                        "anchor_y": y0, "page": pg["page"].page_number - 1,
+                        "text": " ".join(l.text for l in g)})
+    return regions
+
+
+# ---------------------------------------------------------------- images
+def render_crop(page, bbox, px_per_pt, blank=()):
+    x0, y0, x1, y1 = bbox
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(float(page.width), x1), min(float(page.height), y1)
+    img = page.crop((x0, y0, x1, y1)).to_image(resolution=px_per_pt * PT_PER_IN).original
+    img = img.convert("L")
+    if blank:
+        from PIL import ImageDraw
+        d = ImageDraw.Draw(img)
+        for bx0, by0, bx1, by1 in blank:   # paint over neighbouring text lines
+            d.rectangle([(bx0 - x0 - 1) * px_per_pt, (by0 - y0 - 0.5) * px_per_pt,
+                         (bx1 - x0 + 1) * px_per_pt, (by1 - y0 + 0.5) * px_per_pt], fill=255)
+    return img
+
+
+def trim_white(img, pad=6, thresh=245):
+    a = np.asarray(img)
+    mask = a < thresh
+    if not mask.any():
+        return img
+    ys, xs = np.where(mask)
+    y0, y1 = max(0, ys.min() - pad), min(a.shape[0], ys.max() + pad + 1)
+    x0, x1 = max(0, xs.min() - pad), min(a.shape[1], xs.max() + pad + 1)
+    return img.crop((x0, y0, x1, y1))
+
+
+def eink(img, gamma=1.35, sharpen=True):
+    """Grayscale, stretch contrast, darken midtones so thin lines survive e-ink."""
+    img = ImageOps.autocontrast(img, cutoff=0.5)
+    lut = [round(255 * (v / 255) ** gamma) for v in range(256)]
+    img = img.point(lut)
+    if sharpen:
+        img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=70, threshold=2))
+    return img
+
+
+def fit(img, w, h):
+    s = min(w / img.width, h / img.height, 1.0)
+    if s < 1.0:
+        img = img.resize((max(1, round(img.width * s)), max(1, round(img.height * s))), Image.LANCZOS)
+    return img
+
+
+def tiles(img, tw, th, overlap=0.08):
+    """Cut an image into tw x th tiles with some overlap. Returns list of (r, c, tile)."""
+    sx = max(1, math.ceil((img.width - tw * overlap) / (tw * (1 - overlap))))
+    sy = max(1, math.ceil((img.height - th * overlap) / (th * (1 - overlap))))
+    stepx = (img.width - tw) / (sx - 1) if sx > 1 else 0
+    stepy = (img.height - th) / (sy - 1) if sy > 1 else 0
+    out = []
+    for r in range(sy):
+        for c in range(sx):
+            x = round(c * stepx)
+            y = round(r * stepy)
+            out.append((r + 1, c + 1, sy, sx, img.crop((x, y, min(img.width, x + tw), min(img.height, y + th)))))
+    return out
+
+
+def to_jpeg(img):
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=88, optimize=True, progressive=False)
+    return buf.getvalue()
+
+
+def dither4(img):
+    """Optional: 4-level gray with Floyd-Steinberg dithering, like e-ink wallpapers."""
+    pal = Image.new("P", (1, 1))
+    pal.putpalette([0, 0, 0, 85, 85, 85, 170, 170, 170, 255, 255, 255] + [0, 0, 0] * 252)
+    return img.convert("RGB").quantize(palette=pal, dither=Image.FLOYDSTEINBERG).convert("L")
+
+
+# ---------------------------------------------------------------- text -> html
+def esc(s):
+    return html.escape(s, quote=False)
+
+
+def words_to_html(words):
+    out, cur, curfmt = [], [], None
+    for w in words:
+        fmt = (w["bold"], w["italic"] and not w["bold"], w["script"]) if w["text"] != " " else curfmt
+        if fmt != curfmt and cur:
+            out.append((curfmt, "".join(cur)))
+            cur = []
+        curfmt = fmt
+        cur.append(w["text"])
+    if cur:
+        out.append((curfmt, "".join(cur)))
+    res = []
+    for fmt, t in out:
+        s = esc(t)
+        if fmt is None:
+            res.append(s)
+            continue
+        b, i, sc = fmt
+        lead = s[:len(s) - len(s.lstrip())]
+        trail = s[len(s.rstrip()):]
+        s = s.strip()
+        if not s:
+            res.append(lead + trail)
+            continue
+        if sc:
+            s = f"<{sc}>{s}</{sc}>"
+        if i:
+            s = f"<i>{s}</i>"
+        if b:
+            s = f"<b>{s}</b>"
+        res.append(lead + s + trail)
+    return "".join(res)
+
+
+VOCAB = set()
+
+
+def join_lines_html(lines, body_size):
+    """Join line HTML fragments, removing end-of-line hyphenation when the joined
+    word appears unhyphenated elsewhere in the paper (otherwise keep the hyphen)."""
+    parts = []
+    for ln in lines:
+        h = words_to_html(ln.words(body_size)).strip()
+        if parts:
+            prev = parts[-1]
+            m = re.search(r"([A-Za-z]+)-$", prev)
+            n = re.match(r"^([a-z]+)", h)
+            joined = (m.group(1) + n.group(1)).lower() if (m and n) else ""
+            if m and n and (joined in VOCAB or not VOCAB) and not re.search(r"[A-Z]", m.group(1)):
+                parts[-1] = prev[:-1]
+                parts.append(h)
+                continue
+            parts.append(" ")
+        parts.append(h)
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def link_refs(html_text, known):
+    def fig(m):
+        key = ("figure", m.group(2))
+        if key in known:
+            return f'<a href="{known[key]}">{m.group(0)}</a>'
+        return m.group(0)
+
+    def tab(m):
+        key = ("table", m.group(2))
+        if key in known:
+            return f'<a href="{known[key]}">{m.group(0)}</a>'
+        return m.group(0)
+    html_text = re.sub(r"\b(Fig\.|Figure|Figs\.)\s?(\d+)", fig, html_text)
+    html_text = re.sub(r"\b(Tables?|Tab\.)\s?(\d+)", tab, html_text)
+    return html_text
+
+
+# ---------------------------------------------------------------- main build
+def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=20, max_scale=4.5):
+    pdf = pdfplumber.open(pdf_path)
+    pages, body_size, left, right = analyse(pdf)
+    text_w = right - left
+
+    # vocabulary for de-hyphenation
+    VOCAB.clear()
+    for pg in pages:
+        for ln in pg["lines"]:
+            for w in re.findall(r"[A-Za-z]+", ln.text):
+                VOCAB.add(w.lower())
+
+    # regions per page
+    all_regions = []
+    for pg in pages:
+        pg["regions"] = find_regions(pg, body_size, left, right)
+        all_regions += pg["regions"]
+
+    # title / authors from page 1 (largest text)
+    p1 = pages[0]["lines"]
+    max_size = max(l.size() for l in p1 if l.kind != "header")
+    title_lines = [l for l in p1 if l.size() >= max_size - 0.5]
+    title = " ".join(l.text for l in title_lines)
+    title = re.sub(r"\s+", " ", title).strip()
+    for l in title_lines:
+        l.kind = "title"
+
+    # ---------- images
+    images = {}            # name -> bytes
+    fig_chapters = []      # (key, file, title, html)
+    known = {}
+    eq_imgs = {}
+    base_scale = DEVICE_PPI / PT_PER_IN * zoom
+
+    def save(img, name):
+        if dither:
+            img = dither4(img)
+        images[name] = to_jpeg(img)
+        if debug_dir:
+            os.makedirs(debug_dir, exist_ok=True)
+            img.save(os.path.join(debug_dir, name.replace("/", "_").replace(".jpg", ".png")))
+        return name
+
+    for r in all_regions:
+        page = pdf.pages[r["page"]]
+        if r["kind"] == "equation":
+            img = trim_white(render_crop(page, r["bbox"], 2.4, r.get("blank", ())), pad=4)
+            img = eink(fit(img, SCREEN_W - 20, 400), gamma=1.2, sharpen=False)
+            name = f"img/eq_p{r['page'] + 1}_{int(r['anchor_y'])}.jpg"
+            eq_imgs[id(r)] = save(img, name)
+            continue
+        key = (r["kind"], r["num"])
+        cap_html = join_lines_html(r["caption_lines"], body_size)
+        fname = f"{r['kind']}{r['num']}.xhtml"
+        known[key] = fname
+        label = f"{r['kind'].capitalize()} {r['num']}"
+        cap_plain = re.sub(r"<[^>]+>", "", cap_html)
+        cap_short = re.sub(r"^(Figure|Fig\.|Table|Tab\.)\s*\d+\s*[:.]\s*", "", cap_plain, flags=re.I)
+        cap_short = re.split(r"(?<=\.)\s", cap_short)[0][:90]
+        r["label"], r["file"], r["short"] = label, fname, cap_short
+        if r["bbox"] is None:
+            fig_chapters.append((key, fname, f"{label}: {cap_short}",
+                                 f"<h1>{label}</h1>\n<p class='cap'>{cap_html}</p>\n"
+                                 f"<p class='note'>This {r['kind']} is printed as text in the paper; "
+                                 f"see the text where it is mentioned.</p>"))
+            continue
+        x0, y0, x1, y1 = r["bbox"]
+        inner = [c["size"] for c in page.chars if x0 <= c["x0"] <= x1 and y0 <= c["top"] <= y1
+                 and c["text"].strip()]
+        if inner:
+            small_text = float(np.percentile(inner, 25))
+            scale = min(max(text_px / small_text, 1.6), max_scale)
+        else:
+            scale = base_scale
+        r["scale"] = scale
+        full = trim_white(render_crop(page, r["bbox"], scale))
+        full = eink(full)
+        stem = f"img/{r['kind']}{r['num']}"
+        parts = [f"<h1>{label}</h1>", f"<p class='cap'>{cap_html}</p>"]
+        overview = fit(full, SCREEN_W, SCREEN_H)
+        parts.append(f"<div class='img'><img src='{save(overview, stem + '_overview.jpg')}' alt='{label}'/></div>")
+        wide = full.width > 1.15 * full.height
+        if wide:
+            rot = full.rotate(90, expand=True)
+            rot_fit = fit(rot, SCREEN_W, SCREEN_H)
+            if rot_fit.width * rot_fit.height > overview.width * overview.height * 1.3:
+                parts.append("<p class='pb note'>Rotated view: turn the reader clockwise.</p>")
+                parts.append(f"<div class='img'><img src='{save(rot_fit, stem + '_rotated.jpg')}' "
+                             f"alt='{label} rotated'/></div>")
+        if full.width > SCREEN_W or full.height > SCREEN_H:
+            # pick the tile orientation that needs fewer screens
+            portrait = tiles(full, SCREEN_W, SCREEN_H)
+            land_src = full.rotate(90, expand=True)
+            landscape = tiles(land_src, SCREEN_W, SCREEN_H)
+            use_land = len(landscape) < len(portrait)
+            tl = landscape if use_land else portrait
+            if len(tl) > 1:
+                how = "rotated, turn the reader clockwise" if use_land else "reading order left to right, top to bottom"
+                parts.append(f"<p class='pb note'>Zoomed in: {len(tl)} parts ({how}).</p>")
+                for rr, cc, ny, nx, t in tl:
+                    n = f"{stem}_part_{rr}_{cc}.jpg"
+                    parts.append(f"<p class='pb note'>{label}, part {(rr - 1) * nx + cc} of {len(tl)}</p>"
+                                 f"<div class='img'><img src='{save(t, n)}' alt='{label} part'/></div>")
+        fig_chapters.append((key, fname, f"{label}: {cap_short}", "\n".join(parts)))
+
+    # ---------- text flow
+    chapters = []          # dicts: title, file, blocks(list of html), subs(list of (id, title, level))
+    notes = []
+
+    def new_chapter(t):
+        ch = {"title": t, "file": f"ch{len(chapters):02d}.xhtml", "blocks": [], "subs": [], "notes": [],
+              "refs": 0}
+        chapters.append(ch)
+        return ch
+
+    ch = new_chapter("Title and abstract")
+    ch["blocks"].append(f"<h1>{esc(title)}</h1>")
+    para = []
+    pending = []           # figure markers waiting for the paragraph to end
+    last_line = None
+
+    def flush():
+        nonlocal para, ch
+        if para:
+            is_ref = bool(REF_START_RE.match(para[0].text))
+            if is_ref:
+                ch["refs"] += 1
+            elif ch["refs"] >= 3 and re.match(r"(?i)(references|bibliography)", ch["title"]) \
+                    and re.match(r"^[A-Z]", para[0].text) and sum(len(x.text.split()) for x in para) >= 8:
+                ch = new_chapter("Appendix")
+                ch["blocks"].append("<h1>Appendix</h1>")
+            h = link_refs(join_lines_html(para, body_size), known)
+            cls = " class='ref'" if is_ref else ""
+            ch["blocks"].append(f"<p{cls}>{h}</p>")
+            para = []
+        while pending:
+            ch["blocks"].append(pending.pop(0))
+
+    for pg in pages:
+        page_lines = [l for l in pg["lines"] if l.kind not in ("header", "title")]
+        # two-column check
+        bodies = [l for l in page_lines if l.kind == "body"]
+        mid = (left + right) / 2
+        narrow = [l for l in bodies if (l.x1 - l.x0) < 0.6 * text_w]
+        two_col = len(bodies) > 10 and len(narrow) > 0.6 * len(bodies)
+        regions = pg["regions"]
+
+        def in_region(l):
+            for r in regions:
+                if r.get("bbox") is None:
+                    continue
+                x0, y0, x1, y1 = r["bbox"]
+                cy = (l.top + l.bottom) / 2
+                if y0 - 1 <= cy <= y1 + 1 and (r["kind"] != "equation" or x0 - 2 <= l.x0 <= x1 + 40):
+                    return r
+            return None
+
+        items = []
+        for l in page_lines:
+            if l.kind == "caption":
+                continue
+            r = in_region(l)
+            if r is not None or l.kind in ("math", "infig"):
+                continue
+            col = 0 if (not two_col or l.x0 < mid - 10) else 1
+            items.append((col, l.top, "line", l))
+        for r in regions:
+            col = 0 if (not two_col or r["bbox"] is None or r["bbox"][0] < mid - 10) else 1
+            items.append((col, r["anchor_y"], "region", r))
+        items.sort(key=lambda it: (it[0], it[1]))
+
+        last_flow_bottom = max([l.bottom for l in page_lines if l.kind == "body"], default=0)
+
+        for col, y, typ, obj in items:
+            if typ == "region":
+                r = obj
+                if r["kind"] == "equation":
+                    flush_eq = f"<div class='eq'><img src='{eq_imgs[id(r)]}' alt='{esc(r['text'][:80])}'/>"
+                    if r["num"]:
+                        flush_eq += f"<span class='eqn'>({r['num']})</span>"
+                    flush_eq += "</div>"
+                    # equations belong inside the flow: close paragraph first
+                    if para:
+                        h = link_refs(join_lines_html(para, body_size), known)
+                        ch["blocks"].append(f"<p>{h}</p>")
+                        para = []
+                    ch["blocks"].append(flush_eq)
+                    last_line = None
+                else:
+                    marker = (f"<p class='figref'>&#9656; <a href='{r['file']}'>{r['label']}</a>: "
+                              f"{esc(r['short'])} (in Figures and tables)</p>")
+                    pending.append(marker)
+                continue
+            l = obj
+            if l.kind == "heading":
+                flush()
+                if l.level > 1 and ch["refs"] >= 3:
+                    ch = new_chapter("Appendix")
+                    ch["blocks"].append("<h1>Appendix</h1>")
+                if l.level == 1:
+                    ch = new_chapter(l.text)
+                    ch["blocks"].append(f"<h1>{esc(l.text)}</h1>")
+                else:
+                    hid = f"s{len(ch['subs'])}"
+                    tag = "h2" if l.level == 2 else "h3"
+                    ch["blocks"].append(f"<{tag} id='{hid}'>{esc(l.text)}</{tag}>")
+                    ch["subs"].append((hid, l.text, l.level))
+                last_line = None
+                continue
+            if l.kind == "other":
+                # footnotes: small text below the last body line of the page
+                if l.size() < 0.95 * body_size and l.top > last_flow_bottom and len(l.text) > 3:
+                    ch["notes"].append(join_lines_html([l], body_size))
+                elif para and ch["refs"] >= 1:
+                    para.append(l)          # e.g. a URL line inside a reference
+                    last_line = l
+                elif l.size() >= 0.85 * body_size and len(l.text.split()) >= 3:
+                    flush()
+                    ch["blocks"].append(f"<p class='small'>{join_lines_html([l], body_size)}</p>")
+                continue
+            # body text: decide whether this line starts a new paragraph
+            new_para = False
+            if last_line is None:
+                new_para = not para
+            else:
+                same_page = last_line.page == l.page
+                gap = l.top - last_line.bottom if same_page else 0
+                prev_short = last_line.x1 < right - 0.06 * text_w
+                if same_page and gap > 0.55 * body_size:
+                    new_para = True
+                elif prev_short and re.search(r"[.:?!]\W*$", last_line.text):
+                    new_para = True
+                elif REF_START_RE.match(l.text):
+                    new_para = True
+            if new_para:
+                flush()
+            para.append(l)
+            last_line = l
+    flush()
+
+    for c in chapters:
+        if c["notes"]:
+            c["blocks"].append("<h3>Notes</h3>")
+            c["blocks"] += [f"<p class='small'>{n}</p>" for n in c["notes"]]
+
+    write_epub(out_path, title, chapters, fig_chapters, images)
+    return {"chapters": len(chapters), "figures": sum(1 for k in known if k[0] == "figure"),
+            "tables": sum(1 for k in known if k[0] == "table"), "equations": len(eq_imgs),
+            "images": len(images)}
+
+
+# ---------------------------------------------------------------- epub
+CSS = """body{font-family:serif;line-height:1.45;margin:0 .3em}
+h1{font-size:1.35em;margin:.2em 0 .6em}
+h2{font-size:1.15em;margin:1.2em 0 .4em}
+h3{font-size:1.02em;margin:1em 0 .3em}
+p{margin:0 0 .6em;text-align:left}
+p.ref,p.small{font-size:.85em}
+p.cap{font-size:.9em}
+p.note{font-size:.8em;font-style:italic}
+p.figref{font-size:.85em;font-style:italic;margin:.4em 0 .8em}
+.pb{page-break-before:always}
+div.img{text-align:center;margin:.4em 0}
+div.img img{max-width:100%;max-height:95vh}
+div.eq{text-align:center;margin:.5em 0}
+div.eq img{max-width:100%}
+.eqn{font-size:.85em;margin-left:.4em}
+a{color:inherit}"""
+
+
+def xhtml(title, body):
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en" xml:lang="en">
+<head><meta charset="utf-8"/><title>{esc(title)}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body>
+{body}
+</body>
+</html>"""
+
+
+def write_epub(path, title, chapters, fig_chapters, images):
+    book_id = f"urn:uuid:{uuid.uuid4()}"
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fig_chapters = sorted(fig_chapters, key=lambda f: (f[0][0] != "figure", int(f[0][1])))
+    files = []                       # (id, href, title, html)
+    for i, ch in enumerate(chapters):
+        files.append((f"c{i}", ch["file"], ch["title"], xhtml(ch["title"], "\n".join(ch["blocks"]))))
+    figs_intro = "<h1>Figures and tables</h1><p class='note'>Each figure and table has its own entry in the table of contents.</p>"
+    files.append(("figs", "figures.xhtml", "Figures and tables", xhtml("Figures and tables", figs_intro)))
+    for j, (key, fname, t, body) in enumerate(fig_chapters):
+        files.append((f"f{j}", fname, t, xhtml(t, body)))
+
+    # nav
+    nav = ["<nav epub:type='toc' id='toc'><h1>Contents</h1><ol>"]
+    for ch in chapters:
+        nav.append(f"<li><a href='{ch['file']}'>{esc(ch['title'])}</a>")
+        subs = [s for s in ch["subs"] if s[2] == 2]
+        if subs:
+            nav.append("<ol>" + "".join(f"<li><a href='{ch['file']}#{sid}'>{esc(st)}</a></li>"
+                                        for sid, st, _ in subs) + "</ol>")
+        nav.append("</li>")
+    nav.append("<li><a href='figures.xhtml'>Figures and tables</a><ol>")
+    for key, fname, t, _ in fig_chapters:
+        nav.append(f"<li><a href='{fname}'>{esc(t)}</a></li>")
+    nav.append("</ol></li></ol></nav>")
+    nav_html = xhtml("Contents", "".join(nav))
+
+    # ncx (flat, for older readers)
+    order = 0
+    points = []
+    for _, href, t, _ in files:
+        order += 1
+        points.append(f"<navPoint id='n{order}' playOrder='{order}'><navLabel><text>{esc(t)}</text>"
+                      f"</navLabel><content src='{href}'/></navPoint>")
+    ncx = f"""<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+<head><meta name="dtb:uid" content="{book_id}"/></head>
+<docTitle><text>{esc(title)}</text></docTitle><navMap>{''.join(points)}</navMap></ncx>"""
+
+    manifest = ["<item id='nav' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>",
+                "<item id='ncx' href='toc.ncx' media-type='application/x-dtbncx+xml'/>",
+                "<item id='css' href='style.css' media-type='text/css'/>"]
+    for fid, href, _, _ in files:
+        manifest.append(f"<item id='{fid}' href='{href}' media-type='application/xhtml+xml'/>")
+    for k, name in enumerate(sorted(images)):
+        manifest.append(f"<item id='i{k}' href='{name}' media-type='image/jpeg'/>")
+    spine = "".join(f"<itemref idref='{fid}'/>" for fid, _, _, _ in files)
+    opf = f"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="bookid">{book_id}</dc:identifier><dc:title>{esc(title)}</dc:title>
+<dc:language>en</dc:language><meta property="dcterms:modified">{now}</meta></metadata>
+<manifest>{''.join(manifest)}</manifest><spine toc="ncx">{spine}</spine></package>"""
+
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", """<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""",
+                   compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/toc.ncx", ncx, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/nav.xhtml", nav_html, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/style.css", CSS, compress_type=zipfile.ZIP_DEFLATED)
+        for _, href, _, content in files:
+            z.writestr(f"OEBPS/{href}", content, compress_type=zipfile.ZIP_DEFLATED)
+        for name, data in images.items():
+            z.writestr(f"OEBPS/{name}", data, compress_type=zipfile.ZIP_STORED)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Convert a research PDF into an e-ink friendly EPUB.")
+    ap.add_argument("pdf")
+    ap.add_argument("-o", "--out", help="output .epub (default: next to the PDF)")
+    ap.add_argument("--zoom", type=float, default=1.0,
+                    help="magnification for figures without text; 1.0 = printed size on a 220 ppi screen")
+    ap.add_argument("--text-px", type=int, default=20,
+                    help="target height in pixels for small text inside figures when zoomed (default 20)")
+    ap.add_argument("--dither", action="store_true", help="4-level gray dithering for images")
+    ap.add_argument("--debug-dir", help="also save every image as PNG here for checking")
+    a = ap.parse_args()
+    out = a.out or os.path.splitext(a.pdf)[0] + ".epub"
+    stats = convert(a.pdf, out, zoom=a.zoom, dither=a.dither, debug_dir=a.debug_dir, text_px=a.text_px)
+    print(f"wrote {out}: {stats}")
+
+
+if __name__ == "__main__":
+    main()
