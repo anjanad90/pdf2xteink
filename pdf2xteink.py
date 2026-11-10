@@ -64,9 +64,22 @@ SUBSEC_RE = re.compile(r"^[IVX]+\.[A-Z](\.\d+)?\.\s+\S")                        
 REFS_HEAD_RE = re.compile(r"^(References|Bibliography|Literature Cited)$", re.I)
 REF_START_RE = re.compile(r"^\[\d+\]\s")     # "[15] Z. Cao", not a wrapped "[15], [16]. Lotter"
 NUM_REF_RE = re.compile(r"^\d{1,3}\.\s+\S")    # "12. Salomon A: ..." (only inside References)
-CID_MAP = {"(cid:80)": "∑", "(cid:88)": "∑", "(cid:81)": "∏", "(cid:89)": "∏", "(cid:82)": "∫",
-           "(cid:90)": "∫", "(cid:16)": "(", "(cid:17)": ")", "(cid:0)": "(", "(cid:1)": ")",
-           "(cid:2)": "[", "(cid:3)": "]", "(cid:32)": "(", "(cid:33)": ")"}
+# Glyphs without a Unicode mapping arrive as "(cid:N)"; N means different things in
+# different fonts, so each table applies only to fonts whose name contains its key.
+CID_MAPS = {
+    "CMEX": {"(cid:80)": "∑", "(cid:88)": "∑", "(cid:81)": "∏", "(cid:89)": "∏", "(cid:82)": "∫",
+             "(cid:90)": "∫", "(cid:16)": "(", "(cid:17)": ")", "(cid:0)": "(", "(cid:1)": ")",
+             "(cid:2)": "[", "(cid:3)": "]", "(cid:32)": "(", "(cid:33)": ")"},
+    "CMSY": {"(cid:0)": "−", "(cid:1)": "·", "(cid:2)": "×", "(cid:3)": "∗"},
+    "MathematicalPi-Three": {"(cid:1)": "(", "(cid:2)": ")", "(cid:3)": "[", "(cid:4)": "]"},   # AIP journals
+}
+
+
+def cid_text(t, fontname):
+    for key, table in CID_MAPS.items():
+        if key in fontname:
+            return table.get(t, "?")
+    return "?"
 LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi",
              "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"}
 
@@ -111,6 +124,34 @@ def is_bold(name):
 def is_italic(name):
     n = short_font(name)
     return any(h in n for h in ITALIC_HINTS)
+
+
+def char_text(c):
+    t = LIGATURES.get(c["text"], c["text"])
+    return cid_text(t, c["fontname"]) if t.startswith("(cid:") else t
+
+
+EDGE_NUM_RE = re.compile(r"\((\d{1,3}[a-z]?)\)$")
+
+
+def edge_number(lines, right, min_gap=2.0):
+    """Equation number "(n)" set at the column's right edge, possibly spread over
+    neighbouring rows (tall parentheses of a fraction sit on another row than the
+    digits). Returns (number, x of the opening parenthesis) or None. The number must
+    be set off from the equation by a gap of more than min_gap font sizes (strict when
+    deciding whether a line is an equation at all, loose for known equations)."""
+    cs = sorted((c for l in lines for c in l.all_chars() if c["text"].strip()), key=lambda c: c["x0"])
+    tail = [c for c in cs if c["x0"] > right - 35]
+    m = EDGE_NUM_RE.search("".join(char_text(c) for c in tail))
+    if not m:
+        return None
+    num_chars = tail[len(tail) - len(m.group(0)):]      # the characters of "(n)"
+    x_open = num_chars[0]["x0"]
+    rest = [c["x1"] for c in cs if c["x1"] <= x_open + 0.5 and all(c is not d for d in num_chars)]
+    size = statistics.median(c["size"] for c in cs)
+    if rest and x_open - max(rest) <= min_gap * size:
+        return None
+    return m.group(1), x_open
 
 
 def font_family(name):
@@ -161,7 +202,7 @@ class Line:
         for c in chars:
             t = LIGATURES.get(c["text"], c["text"])
             if t.startswith("(cid:"):
-                t = CID_MAP.get(t, "?")
+                t = cid_text(t, c["fontname"])
             if prev is not None:
                 gap = c["x0"] - prev["x1"]
                 if gap > 0.1 * max(prev["size"], c["size"]) + 0.2:
@@ -222,14 +263,7 @@ class Line:
 
     def set_off_number(self):
         """An equation number "(n)" at the column's right edge, after a wide gap."""
-        if not EQNUM_RE.search(self.text):
-            return False
-        cs = self.all_chars()
-        opens = [k for k, c in enumerate(cs) if c["text"] == "("]
-        if not opens or opens[-1] == 0:
-            return False
-        k = opens[-1]
-        return cs[k]["x0"] > self.cr - 35 and cs[k]["x0"] - cs[k - 1]["x1"] > 2 * self.size()
+        return len(self.all_chars()) > 3 and edge_number([self], self.cr) is not None
 
     def plain_word_run(self, body_family=None):
         """Longest run of consecutive ordinary words (letters only, not in a math font):
@@ -569,6 +603,18 @@ def analyse(pdf):
                     o.kind = "headcont"
                     ln.cont.append(o)
                     last = o
+        # equation numbers split across rows ("( )" on one row, "4" on the next, around
+        # a fraction): the rows sharing the number are display math
+        for ln in lines:
+            if ln.kind in ("math", "header", "caption", "heading") or ln.x1 < ln.cr - 8:
+                continue
+            cy = (ln.top + ln.bottom) / 2
+            k = side(ln.x0, ln.x1, pg["gutter"])
+            rows = [o for o in lines if abs((o.top + o.bottom) / 2 - cy) < 9 and side(o.x0, o.x1, pg["gutter"]) == k
+                    and o.kind not in ("header", "caption", "heading") and o.x1 > o.cr - 40]
+            if len(rows) > 1 and edge_number(rows, ln.cr) and all(o.plain_word_run(body_family) < 3 for o in rows):
+                for o in rows:
+                    o.kind = "math"
         # front matter (title, authors, affiliation markers) holds no equations
         if pg is pages[0]:
             tsize = max((l.size() for l in lines if l.kind != "header"), default=body_size)
@@ -870,24 +916,32 @@ def find_regions(pg, body_size, left, right, prefer=None, votes=None):
         y1 = max(l.bottom for l in g)
         # absorb small orphan lines inside/adjacent to the equation band
         gx0, gx1 = min(l.x0 for l in g), max(l.x1 for l in g)
-        for l in lines:
-            if l.kind in ("other", "body?") and l.top >= y0 - 0.8 * body_size \
-                    and l.bottom <= y1 + 0.8 * body_size and l.x0 >= gx0 - 20 and l.x1 <= gx1 + 20:
-                l.kind = "math"
-                g.append(l)
-                y0, y1 = min(y0, l.top), max(y1, l.bottom)
+        changed = True
+        while changed:
+            changed = False
+            for l in lines:
+                if any(l is o for o in g) or l.kind not in ("other", "body?", "body") \
+                        or l.x0 < gx0 - 20 or l.x1 > gx1 + 20:
+                    continue
+                if l.kind in ("other", "body?"):
+                    near = l.top >= y0 - 0.8 * body_size and l.bottom <= y1 + 0.8 * body_size
+                else:                       # a body-size formula row stacked on the equation
+                    near = (l.top < y1 + 0.3 * body_size and l.bottom > y0 - 0.3 * body_size
+                            and l.plain_word_run() < 2 and (l.x1 - l.x0) < 0.8 * (l.cr - l.cl)
+                            and not re.search(r"[.:;]\W*$", l.text))
+                if near and side(l.x0, l.x1, gutter) in (side(gx0, gx1, gutter), 0):
+                    l.kind = "math"
+                    g.append(l)
+                    y0, y1 = min(y0, l.top), max(y1, l.bottom)
+                    changed = True
         num = None
         x1 = max(l.x1 for l in g)
-        for l in g:
-            m = EQNUM_RE.search(l.text)
-            if m and l.x1 > l.cr - 30:
-                num = m.group(1)
-                # crop before the equation number
-                ccs = sorted(l.all_chars(), key=lambda c: c["x0"])
-                paren = [c for c in ccs if c["text"] == "(" and c["x0"] > l.cr - 40]
-                if paren:
-                    x1 = max([c["x1"] for c in ccs if c["x0"] < paren[-1]["x0"] - 2] +
-                             [o.x1 for o in g if o is not l])
+        en = edge_number(g, max(l.cr for l in g), min_gap=0.5)
+        if en:
+            num = en[0]
+            # crop before the equation number
+            x1 = max([c["x1"] for l in g for c in l.all_chars() if c["x1"] < en[1] - 1]
+                     + [min(l.x0 for l in g) + 5])
         x0 = min(l.x0 for l in g)
         blank = [(l.x0, l.top, l.x1, l.bottom) for l in lines
                  if l.kind in ("body", "heading", "caption") and l.bottom > y0 - 4 and l.top < y1 + 4]
