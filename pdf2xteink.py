@@ -1480,7 +1480,13 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
                 rside, lside = side(x0 + 4, x1 - 4, pg["gutter"]), side(l.x0, l.x1, pg["gutter"])
                 if rside and lside and rside != lside:
                     continue          # region and line are in different columns
-                if y0 - 1 <= cy <= y1 + 1 and (r["kind"] != "equation" or x0 - 2 <= l.x0 <= x1 + 40):
+                if r["kind"] == "equation":
+                    # tightly set inline-ish equations touch the text line above them: the
+                    # line belongs to the equation only if most of its height is inside
+                    overlap = min(l.bottom, y1) - max(l.top, y0)
+                    if overlap > 0.5 * (l.bottom - l.top) and x0 - 2 <= l.x0 <= x1 + 40:
+                        return r
+                elif y0 - 1 <= cy <= y1 + 1:
                     return r
             return None
 
