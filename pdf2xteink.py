@@ -50,13 +50,16 @@ DEVICE_PPI = 220                      # X4 Pro panel density
 PT_PER_IN = 72
 MATH_FONT_HINTS = ("CMMI", "CMSY", "CMEX", "CMR", "CMBX", "MSBM", "MSAM",
                    "CambriaMath", "Math", "Symbol", "STIX", "rsfs", "EUSM", "EUFM")
-BOLD_HINTS = ("Bold", "Medi", "Semibold", "Black", "Heavy", "CMBX", "-B")
+BOLD_HINTS = ("Bold", "Medi", "Semibold", "Black", "Heavy", "CMBX", "SFBX", "-B")
 ITALIC_HINTS = ("Ital", "Oblique", "-It", "CMTI")
 # "Figure 3:", "Fig. 3.", "FIGURE 3.", "TABLE IV" (IEEE: number alone, title on the next line)
 CAPTION_RE = re.compile(r"^(Figure|Fig\.?|Table|Tab\.)\s*(\d+|[IVX]+)(?:\s*[:.|]|\s*$)", re.I)
 EQNUM_RE = re.compile(r"\((\d+[a-z]?)\)\s*$")
 HEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+){0,3})\.?\s+\S")
-REF_START_RE = re.compile(r"^\[\d+\]")
+ROMAN_HEAD_RE = re.compile(r"^[IVX]+\.\s+[A-Z][A-Z0-9 ,:;&()\-–—]+$")   # IEEE "III. EXPERIMENTAL RESULTS"
+LETTER_HEAD_RE = re.compile(r"^[A-H]\.\s+[A-Z]")                                 # IEEE "B. Graph Construction"
+REFS_HEAD_RE = re.compile(r"^(References|Bibliography|Literature Cited)$", re.I)
+REF_START_RE = re.compile(r"^\[\d+\]\s")     # "[15] Z. Cao", not a wrapped "[15], [16]. Lotter"
 CID_MAP = {"(cid:80)": "∑", "(cid:88)": "∑", "(cid:81)": "∏", "(cid:89)": "∏", "(cid:82)": "∫",
            "(cid:90)": "∫", "(cid:16)": "(", "(cid:17)": ")", "(cid:0)": "(", "(cid:1)": ")",
            "(cid:2)": "[", "(cid:3)": "]", "(cid:32)": "(", "(cid:33)": ")"}
@@ -98,6 +101,17 @@ def is_bold(name):
 def is_italic(name):
     n = short_font(name)
     return any(h in n for h in ITALIC_HINTS)
+
+
+def font_family(name):
+    """"Times-Roman" -> "Times", "NimbusRomNo9L-ReguItal" -> "NimbusRomNo9L"."""
+    return re.split(r"[-,]", short_font(name))[0]
+
+
+def is_small_cap(c, base_bottom):
+    """A smaller capital sitting on the line's baseline (small caps: "INTRODUCTION"
+    with only the "I" at full size), as opposed to a raised/lowered script."""
+    return (c["text"].isupper() or c["text"] in "-&,:") and abs(c["bottom"] - base_bottom) < 0.8
 
 
 # ---------------------------------------------------------------- lines
@@ -143,7 +157,7 @@ class Line:
                 if gap > 0.1 * max(prev["size"], c["size"]) + 0.2:
                     out.append({"text": " ", "bold": False, "italic": False, "script": ""})
             script = ""
-            if c in self.small or c["size"] < 0.85 * body_size:
+            if (c in self.small or c["size"] < 0.85 * body_size) and not is_small_cap(c, base_bot):
                 cmid = (c["top"] + c["bottom"]) / 2
                 if cmid < mid - 1.0:
                     script = "sup"
@@ -182,6 +196,10 @@ class Line:
     def bold_fraction(self):
         cs = [c for c in self.chars if c["text"].strip()]
         return sum(is_bold(c["fontname"]) for c in cs) / max(1, len(cs))
+
+    def font_fraction(self, test):
+        cs = [c for c in self.all_chars() if c["text"].strip()]
+        return sum(bool(test(c["fontname"])) for c in cs) / max(1, len(cs))
 
     def size(self):
         return statistics.median(c["size"] for c in self.chars)
@@ -263,7 +281,8 @@ def build_lines(page, page_no, body_size, gutter=None):
 
     # small chars: attach to a main line if they sit inside/next to it, else own lines
     orphan = []
-    for c in small:
+    base_bot = {id(ln): statistics.median(c["bottom"] for c in ln.chars) for ln in lines}
+    for c in sorted(small, key=lambda c: c["x0"]):
         cy = (c["top"] + c["bottom"]) / 2
         cside = side(c["x0"], c["x1"], gutter)
         best, bestd = None, 1e9
@@ -277,6 +296,8 @@ def build_lines(page, page_no, body_size, gutter=None):
                     best, bestd = ln, d
         if best is not None and best.size() >= 0.88 * body_size:
             best.small.append(c)
+            if is_small_cap(c, base_bot[id(best)]):
+                best.x1 = max(best.x1, c["x1"])     # a small-caps word continues the line
         else:
             orphan.append(c)
     # orphan small chars form their own lines (figure labels, tables, footnotes)
@@ -357,9 +378,30 @@ def analyse(pdf):
             if near_edge and (norm_header(ln.text) in repeat or re.fullmatch(r"\d{1,3}", ln.text)):
                 ln.kind = "header"
 
+    fams = Counter(font_family(c["fontname"]) for p in pdf.pages[:3] for c in p.chars
+                   if abs(c["size"] - body_size) < 0.6 and c["text"].strip())
+    body_family = fams.most_common(1)[0][0] if fams else ""
+
+    def styled(ln):
+        """Set apart from body text: italic, or a different font family (sans headings)."""
+        return ln.font_fraction(is_italic) > 0.8 or \
+            ln.font_fraction(lambda f: font_family(f) != body_family and not is_math_font(f)) > 0.8
+
+    def after_refs(o):
+        """True when line o comes after the References heading in reading order."""
+        if refs_at is None:
+            return False
+        p, hs, htop = refs_at
+        if o.page != p:
+            return o.page > p
+        k = side(o.x0, o.x1, pg["gutter"])
+        return k > hs if (hs and k and k != hs) else o.top > htop
+
     # classify lines
+    refs_at = None                       # (page, column side, top) of the References heading
     for pg in pages:
         for ln in pg["lines"]:
+            ln.cont = []                 # continuation lines of a two-line heading
             if ln.kind == "header":
                 continue
             s = ln.size()
@@ -378,12 +420,21 @@ def analyse(pdf):
                   and (HEADING_NUM_RE.match(t) or s > body_size + 1.2)):
                 ln.kind = "heading"
                 m = HEADING_NUM_RE.match(t)
-                if s > body_size + 1.2:
-                    ln.level = 1
-                elif m:
+                if m:                    # numbering decides depth: "2.1" is a subsection at any size
                     ln.level = min(3, m.group(1).count(".") + 1)
+                elif s > body_size + 1.2:
+                    ln.level = 1
                 else:
                     ln.level = 2
+            elif s >= 0.8 * body_size and REFS_HEAD_RE.match(t):
+                ln.kind, ln.level = "heading", 1          # unnumbered "References" in any style
+                if refs_at is None:
+                    refs_at = (ln.page, side(ln.x0, ln.x1, pg["gutter"]), ln.top)
+            elif s >= body_size - 1.0 and len(t) < 90 and ROMAN_HEAD_RE.match(t):
+                ln.kind, ln.level = "heading", 1          # IEEE section, small caps, not bold
+            elif (s >= body_size - 1.0 and len(t) < 70 and LETTER_HEAD_RE.match(t)
+                  and not re.search(r"[.:]\s*$", t) and ln.x1 < ln.cr - 0.1 * col_w and styled(ln)):
+                ln.kind, ln.level = "heading", 2          # IEEE subsection, italic sans
             elif abs(s - body_size) < 0.8 and ln.max_word_gap() < 1.3 * body_size:
                 ln.kind = "body" if width > 0.5 * col_w else "body?"
             else:
@@ -396,6 +447,49 @@ def analyse(pdf):
             near = [o for o in lines if o is not ln and o.kind == "body"
                     and (abs(o.top - ln.bottom) < 1.6 * body_size or abs(ln.top - o.bottom) < 1.6 * body_size)]
             ln.kind = "body" if near else "other"
+        # running text set smaller than body (IEEE bold 9pt abstract): a block of
+        # similar wide lines with normal word spacing reads as body text. Lines below
+        # the last body line of their column are footnotes and stay "other".
+        last_body = {}
+        for o in lines:
+            if o.kind == "body":
+                k = side(o.x0, o.x1, pg["gutter"])
+                last_body[k] = max(last_body.get(k, 0), o.bottom)
+
+        def small_block(o):
+            s = o.size()
+            return (o.kind == "other" and 0.78 * body_size <= s <= body_size - 0.4
+                    and o.max_word_gap() < 1.3 * s and (o.x1 - o.x0) > 0.5 * (o.cr - o.cl))
+        cand = [o for o in lines if small_block(o)]
+        for o in cand:
+            k = side(o.x0, o.x1, pg["gutter"])
+            floor = max(last_body.get(k, 0), last_body.get(0, 0))
+            if o.top > floor and (k in last_body or o.top > 0.88 * pg["h"]) and not after_refs(o):
+                continue                     # footnote: below the column's text, or low on the page
+            if any(p is not o and abs(p.size() - o.size()) < 0.3 and side(p.x0, p.x1, pg["gutter"]) == k
+                   and min(abs(p.top - o.bottom), abs(o.top - p.bottom)) < 1.2 * o.size() for p in cand):
+                o.kind = "body"
+        # two-line headings: a line right below a heading, in the same style, that the
+        # heading runs into (long heading line or a trailing hyphen)
+        for ln in lines:
+            if ln.kind != "heading":
+                continue
+            last = ln
+            for o in lines:
+                if o is ln or o.kind not in ("other", "body", "body?", "heading") or \
+                        side(o.x0, o.x1, pg["gutter"]) != side(ln.x0, ln.x1, pg["gutter"]):
+                    continue
+                if o.kind == "heading" and (HEADING_NUM_RE.match(o.text) or ROMAN_HEAD_RE.match(o.text)
+                                            or LETTER_HEAD_RE.match(o.text)):
+                    continue                 # the next heading, not a continuation
+                runs_on = last.text.endswith("-") or last.x1 > ln.cr - 0.15 * (ln.cr - ln.cl)
+                if (0 <= o.top - last.bottom < 0.5 * ln.size() and runs_on
+                        and abs(o.size() - ln.size()) < 0.6
+                        and abs(o.bold_fraction() - ln.bold_fraction()) < 0.2
+                        and not HEADING_NUM_RE.match(o.text)):
+                    o.kind = "headcont"
+                    ln.cont.append(o)
+                    last = o
         # a caption starts its own block: a same-size text line just above it in the
         # same column means it is a wrapped body line ("... as shown in" / "Figure 8.")
         for ln in lines:
@@ -876,7 +970,7 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
             ch["blocks"].append(pending.pop(0))
 
     for pg in pages:
-        page_lines = [l for l in pg["lines"] if l.kind not in ("header", "title")]
+        page_lines = [l for l in pg["lines"] if l.kind not in ("header", "title", "headcont")]
         # two-column check
         bodies = [l for l in page_lines if l.kind == "body"]
         mid = pg["gutter"] or (left + right) / 2
@@ -939,20 +1033,25 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
                 if l.level > 1 and ch["refs"] >= 3:
                     ch = new_chapter("Appendix")
                     ch["blocks"].append("<h1>Appendix</h1>")
+                htext = html.unescape(re.sub(r"<[^>]+>", "", join_lines_html([l] + l.cont, body_size)))
                 if l.level == 1:
-                    ch = new_chapter(l.text)
-                    ch["blocks"].append(f"<h1>{esc(l.text)}</h1>")
+                    ch = new_chapter(htext)
+                    ch["blocks"].append(f"<h1>{esc(htext)}</h1>")
                 else:
                     hid = f"s{len(ch['subs'])}"
                     tag = "h2" if l.level == 2 else "h3"
-                    ch["blocks"].append(f"<{tag} id='{hid}'>{esc(l.text)}</{tag}>")
-                    ch["subs"].append((hid, l.text, l.level))
+                    ch["blocks"].append(f"<{tag} id='{hid}'>{esc(htext)}</{tag}>")
+                    ch["subs"].append((hid, htext, l.level))
                 last_line = None
                 continue
             if l.kind == "other":
                 # footnotes: small text below the last body line of the page
                 if l.size() < 0.95 * body_size and l.top > last_flow_bottom and len(l.text) > 3:
                     ch["notes"].append(join_lines_html([l], body_size))
+                elif REF_START_RE.match(l.text) and re.match(r"(?i)(references|bibliography)", ch["title"]):
+                    flush()                 # a reference entry starts here
+                    para.append(l)
+                    last_line = l
                 elif para and ch["refs"] >= 1:
                     para.append(l)          # e.g. a URL line inside a reference
                     last_line = l
