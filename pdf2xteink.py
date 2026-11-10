@@ -85,6 +85,12 @@ def caption_key(m):
     return kind, n if n.isdigit() else str(roman_to_int(n))
 
 
+def page_chars(page):
+    """The page's characters, without the degenerate ones (size below 1pt): some PDFs
+    carry zero-size copies of figure labels that would otherwise join text lines."""
+    return [c for c in page.chars if c["size"] >= 1.0]
+
+
 def short_font(name):
     return name.split("+")[-1]
 
@@ -234,7 +240,7 @@ def find_gutter(pdf, body_size):
     w = int(float(pdf.pages[0].width))
     cov = np.zeros(w + 2)
     for p in pdf.pages:
-        for c in p.chars:
+        for c in page_chars(p):
             if abs(c["size"] - body_size) < 0.6 and c["text"].strip():
                 cov[max(0, int(c["x0"])):min(w, int(c["x1"])) + 1] += 1
     if not cov.any():
@@ -283,7 +289,7 @@ def side(x0, x1, gutter):
 
 def build_lines(page, page_no, body_size, gutter=None):
     """Group chars into visual lines; small chars attach to the nearest main line."""
-    chars = [c for c in page.chars if c.get("upright", True) and c["text"] != ""]
+    chars = [c for c in page_chars(page) if c.get("upright", True) and c["text"] != ""]
     big = [c for c in chars if c["size"] >= 0.88 * body_size]
     small = [c for c in chars if c["size"] < 0.88 * body_size]
 
@@ -327,10 +333,13 @@ def build_lines(page, page_no, body_size, gutter=None):
     srows = []
     for c in orphan:
         cy = (c["top"] + c["bottom"]) / 2
-        for r in srows:
-            if abs(r["cy"] - cy) <= 0.4 * c["size"]:
-                r["chars"].append(c)
-                break
+        # of the rows at this height, join the one with characters nearest in x (a
+        # small-caps "IG" belongs with its "F", not with the other column's line)
+        near = [r for r in srows if abs(r["cy"] - cy) <= 0.4 * c["size"]]
+        if near:
+            r = min(near, key=lambda r: min(abs(d["x0"] - c["x0"]) for d in r["chars"]))
+            r["chars"].append(c)
+            r["cy"] += (cy - r["cy"]) / len(r["chars"])      # running mean, like the main rows
         else:
             srows.append({"cy": cy, "chars": [c]})
     lines += [Line(part, page_no) for r in srows for part in split_at_gutter(r["chars"], gutter, body_size)]
@@ -351,7 +360,7 @@ def norm_header(t):
 def analyse(pdf):
     sizes = Counter()
     for p in pdf.pages:
-        for c in p.chars:
+        for c in page_chars(p):
             sizes[round(c["size"], 1)] += 1
     body_size = sizes.most_common(1)[0][0]
     gutter = find_gutter(pdf, body_size)
@@ -400,7 +409,7 @@ def analyse(pdf):
             if near_edge and (norm_header(ln.text) in repeat or re.fullmatch(r"\d{1,3}", ln.text)):
                 ln.kind = "header"
 
-    fams = Counter(font_family(c["fontname"]) for p in pdf.pages[:3] for c in p.chars
+    fams = Counter(font_family(c["fontname"]) for p in pdf.pages[:3] for c in page_chars(p)
                    if abs(c["size"] - body_size) < 0.6 and c["text"].strip())
     body_family = fams.most_common(1)[0][0] if fams else ""
 
@@ -1114,7 +1123,7 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
                                  f"see the text where it is mentioned.</p>"))
             continue
         x0, y0, x1, y1 = r["bbox"]
-        inner = [c["size"] for c in page.chars if x0 <= c["x0"] <= x1 and y0 <= c["top"] <= y1
+        inner = [c["size"] for c in page_chars(page) if x0 <= c["x0"] <= x1 and y0 <= c["top"] <= y1
                  and c["text"].strip()]
         if inner:
             small_text = float(np.percentile(inner, 25))

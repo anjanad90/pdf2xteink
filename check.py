@@ -7,10 +7,11 @@
 Columns
   chap / head        chapters in the EPUB / heading lines found (title excluded)
   fig / tab / eq     figures, tables, display equations exported
-  exp f/t            expected figures/tables, estimated independently of the
-                     converter: the highest number seen after "Figure"/"Fig."/
-                     "Table" (Arabic or Roman) anywhere in the PDF's words
-  merged             body-size lines that still span both columns (should be 0)
+  exp f/t            expected figures/tables: confirmed by hand (CONFIRMED) for the
+                     test papers, otherwise estimated independently of the converter
+                     as the highest number seen after "Figure"/"Fig."/"Table"
+                     (Arabic or Roman) anywhere in the PDF's words
+  merged             body-size lines that still span both columns (should be 0; two-column papers only)
   X                  the conversion crashed; the error is listed under the table
 """
 
@@ -28,6 +29,13 @@ import pdfplumber
 import pdf2xteink as P
 
 ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50}
+
+# Figure/table counts confirmed by hand for test_papers/ (paper -> (figures, tables)).
+# For other papers the "exp" columns fall back to the caption-text estimate.
+CONFIRMED = {
+    "dai_2017": (8, 7), "du_2023": (3, 4), "graham_2017": (3, 6), "logullo_2022": (4, 2),
+    "zhu_2018": (5, 7), "jeon_2026": (5, 13), "sechopoulos_2013": (7, 0), "sidky_2009": (17, 0),
+}
 
 
 def roman(s):
@@ -64,6 +72,8 @@ def expected_counts(pdf):
 def merged_lines(pages, body_size):
     """Body-size lines with a wide gap at the page centre and real text on both sides."""
     count = 0
+    if not pages or pages[0].get("gutter") is None:
+        return 0                     # one-column paper: wide gaps near the centre are not merges
     for pg in pages:
         mid = pg["w"] / 2
         for l in pg["lines"]:
@@ -110,16 +120,20 @@ def main():
             tb = traceback.extract_tb(e.__traceback__)[-1]
             crashes.append(f"{name}: {type(e).__name__}: {e} (pdf2xteink.py line {tb.lineno}: {tb.line})")
             st = {"chapters": "X", "figures": "X", "tables": "X", "equations": "X"}
-        rows.append((name, st["chapters"], heads, st["figures"], max(exp["figure"], default=0),
-                     st["tables"], max(exp["table"], default=0), st["equations"], merged, exp))
+        est = (max(exp["figure"], default=0), max(exp["table"], default=0))
+        ef, et = CONFIRMED.get(name, est)
+        if name in CONFIRMED and est != CONFIRMED[name]:
+            crashes.append(f"{name}: caption-text estimate {est} differs from confirmed {CONFIRMED[name]}")
+        rows.append((name, st["chapters"], heads, st["figures"], ef, st["tables"], et,
+                     st["equations"], merged, exp))
 
-    hdr = f"{'paper':<14}{'chap':>5}{'head':>6}{'fig':>5}{'exp':>5}{'tab':>5}{'exp':>5}{'eq':>5}{'merged':>8}"
+    hdr = f"{'paper':<17}{'chap':>5}{'head':>6}{'fig':>5}{'exp':>5}{'tab':>5}{'exp':>5}{'eq':>5}{'merged':>8}"
     print(hdr)
     print("-" * len(hdr))
     for name, ch, hd, f, ef, t, et, eq, mg, _ in rows:
-        print(f"{name:<14}{ch:>5}{hd:>6}{f:>5}{ef:>5}{t:>5}{et:>5}{eq:>5}{mg:>8}")
+        print(f"{name:<17}{ch:>5}{hd:>6}{f:>5}{ef:>5}{t:>5}{et:>5}{eq:>5}{mg:>8}")
     for c in crashes:
-        print("CRASH", c)
+        print("NOTE" if "estimate" in c else "CRASH", c)
     if a.expected:
         print()
         for r in rows:
