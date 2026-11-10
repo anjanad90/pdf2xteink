@@ -167,7 +167,61 @@ class Line:
         return statistics.median(c["size"] for c in self.chars)
 
 
-def build_lines(page, page_no, body_size):
+def find_gutter(pdf, body_size):
+    """x position of the gap between two text columns, or None for one column.
+    Looks for a band near the page centre that body-size text (summed over the
+    whole paper) almost never covers."""
+    w = int(float(pdf.pages[0].width))
+    cov = np.zeros(w + 2)
+    for p in pdf.pages:
+        for c in p.chars:
+            if abs(c["size"] - body_size) < 0.6 and c["text"].strip():
+                cov[max(0, int(c["x0"])):min(w, int(c["x1"])) + 1] += 1
+    if not cov.any():
+        return None
+    low = cov <= 0.12 * cov.max()
+    best, run = None, None
+    for x in range(int(0.35 * w), int(0.65 * w)):
+        if low[x]:
+            run = [x, x] if run is None else [run[0], x]
+            if best is None or run[1] - run[0] > best[1] - best[0]:
+                best = list(run)
+        else:
+            run = None
+    if best is None or best[1] - best[0] < 4:
+        return None
+    return (best[0] + best[1]) / 2
+
+
+def split_at_gutter(chars, gutter, body_size):
+    """Cut a row of chars where a wide gap crosses the column gutter, so left- and
+    right-column lines at the same height stay separate. Full-width lines (title,
+    wide captions) have no wide gap at the gutter and stay whole."""
+    if gutter is None or len(chars) < 2:
+        return [chars]
+    cs = sorted(chars, key=lambda c: c["x0"])
+    parts, cur = [], [cs[0]]
+    for a, b in zip(cs, cs[1:]):
+        if b["x0"] - a["x1"] >= 0.6 * body_size and a["x1"] <= gutter + 3 and b["x0"] >= gutter - 3:
+            parts.append(cur)
+            cur = []
+        cur.append(b)
+    parts.append(cur)
+    return parts
+
+
+def side(x0, x1, gutter):
+    """-1 left column, 1 right column, 0 spans both (or no gutter)."""
+    if gutter is None:
+        return 0
+    if x1 <= gutter + 3:
+        return -1
+    if x0 >= gutter - 3:
+        return 1
+    return 0
+
+
+def build_lines(page, page_no, body_size, gutter=None):
     """Group chars into visual lines; small chars attach to the nearest main line."""
     chars = [c for c in page.chars if c.get("upright", True) and c["text"] != ""]
     big = [c for c in chars if c["size"] >= 0.88 * body_size]
@@ -185,14 +239,18 @@ def build_lines(page, page_no, body_size):
                 break
         else:
             rows.append({"cy": cy, "chars": [c]})
-    lines = [Line(r["chars"], page_no) for r in rows]
+    lines = [Line(part, page_no) for r in rows for part in split_at_gutter(r["chars"], gutter, body_size)]
 
     # small chars: attach to a main line if they sit inside/next to it, else own lines
     orphan = []
     for c in small:
         cy = (c["top"] + c["bottom"]) / 2
+        cside = side(c["x0"], c["x1"], gutter)
         best, bestd = None, 1e9
         for ln in lines:
+            lside = side(ln.x0, ln.x1, gutter)
+            if lside and cside and lside != cside:
+                continue          # never attach across the column gutter
             if ln.top - 4.5 <= cy <= ln.bottom + 4.5 and ln.x0 - 4 <= c["x0"] <= ln.x1 + 30:
                 d = abs(cy - (ln.top + ln.bottom) / 2)
                 if d < bestd:
@@ -212,7 +270,7 @@ def build_lines(page, page_no, body_size):
                 break
         else:
             srows.append({"cy": cy, "chars": [c]})
-    lines += [Line(r["chars"], page_no) for r in srows]
+    lines += [Line(part, page_no) for r in srows for part in split_at_gutter(r["chars"], gutter, body_size)]
     for ln in lines:
         ln.top = min(c["top"] for c in ln.chars + ln.small)
         ln.bottom = max(c["bottom"] for c in ln.chars + ln.small)
@@ -233,22 +291,38 @@ def analyse(pdf):
         for c in p.chars:
             sizes[round(c["size"], 1)] += 1
     body_size = sizes.most_common(1)[0][0]
+    gutter = find_gutter(pdf, body_size)
 
     pages = []
     for i, p in enumerate(pdf.pages):
-        pages.append({"page": p, "lines": build_lines(p, i, body_size),
-                      "w": float(p.width), "h": float(p.height)})
+        pages.append({"page": p, "lines": build_lines(p, i, body_size, gutter),
+                      "w": float(p.width), "h": float(p.height), "gutter": gutter})
 
-    # text block margins from main-size, wide lines
-    xs0, xs1 = [], []
+    # text block margins from main-size, wide lines (per column when there are two)
+    edges = {-1: ([], []), 0: ([], []), 1: ([], [])}
+    min_w = (0.25 if gutter else 0.4) * pages[0]["w"]
     for pg in pages:
         for ln in pg["lines"]:
-            if abs(ln.size() - body_size) < 0.6 and (ln.x1 - ln.x0) > 0.4 * pg["w"]:
-                xs0.append(ln.x0)
-                xs1.append(ln.x1)
-    left = statistics.median(xs0) if xs0 else 72.0
-    right = statistics.median(xs1) if xs1 else pages[0]["w"] - 72
+            if abs(ln.size() - body_size) < 0.6 and (ln.x1 - ln.x0) > min_w:
+                s = side(ln.x0, ln.x1, gutter)
+                edges[s][0].append(ln.x0)
+                edges[s][1].append(ln.x1)
+
+    def med(xs, default):
+        return statistics.median(xs) if xs else default
+    if gutter:
+        left = med(edges[-1][0], 54.0)
+        right = med(edges[1][1], pages[0]["w"] - 54)
+        cols = {-1: (left, med(edges[-1][1], gutter - 6)), 1: (med(edges[1][0], gutter + 6), right),
+                0: (left, right)}
+    else:
+        left = med(edges[0][0], 72.0)
+        right = med(edges[0][1], pages[0]["w"] - 72)
+        cols = {0: (left, right)}
     text_w = right - left
+    for pg in pages:
+        for ln in pg["lines"]:
+            ln.cl, ln.cr = cols[side(ln.x0, ln.x1, gutter)]   # bounds of the line's column
 
     # running headers/footers: same text near top/bottom on many pages
     hdr = Counter()
@@ -270,8 +344,9 @@ def analyse(pdf):
                 continue
             s = ln.size()
             width = ln.x1 - ln.x0
+            col_w = ln.cr - ln.cl
             t = ln.text
-            indented = ln.x0 > left + 0.08 * text_w
+            indented = ln.x0 > ln.cl + 0.08 * col_w
             mf = ln.math_fraction()
             nchar = len(t.replace(" ", ""))
             if (mf >= 0.45 and (indented or EQNUM_RE.search(t))) or (mf >= 0.85 and nchar >= 12) or \
@@ -290,7 +365,7 @@ def analyse(pdf):
                 else:
                     ln.level = 2
             elif abs(s - body_size) < 0.8 and ln.max_word_gap() < 1.3 * body_size:
-                ln.kind = "body" if width > 0.5 * text_w else "body?"
+                ln.kind = "body" if width > 0.5 * col_w else "body?"
             else:
                 ln.kind = "other"
         # short body-size lines count as body if they sit next to a full body line
@@ -321,7 +396,13 @@ def find_regions(pg, body_size, left, right):
         num = m.group(2)
         block = [ln]
         last = ln
+        cap_side = side(ln.x0, ln.x1, pg["gutter"])
         for nxt in lines[i + 1:]:
+            # continuation lines come from the caption's own column; a full-width
+            # caption's short last line starts at the caption's left edge
+            nside = side(nxt.x0, nxt.x1, pg["gutter"])
+            if nside != cap_side and not (cap_side == 0 and abs(nxt.x0 - ln.x0) < 15):
+                continue
             if nxt.kind in ("body", "body?") and nxt.top - last.bottom < 0.6 * body_size \
                     and abs(nxt.size() - body_size) < 0.8:
                 block.append(nxt)
@@ -397,11 +478,11 @@ def find_regions(pg, body_size, left, right):
         x1 = max(l.x1 for l in g)
         for l in g:
             m = EQNUM_RE.search(l.text)
-            if m and l.x1 > right - 30:
+            if m and l.x1 > l.cr - 30:
                 num = m.group(1)
                 # crop before the equation number
                 ccs = sorted(l.all_chars(), key=lambda c: c["x0"])
-                paren = [c for c in ccs if c["text"] == "(" and c["x0"] > right - 40]
+                paren = [c for c in ccs if c["text"] == "(" and c["x0"] > l.cr - 40]
                 if paren:
                     x1 = max([c["x1"] for c in ccs if c["x0"] < paren[-1]["x0"] - 2] +
                              [o.x1 for o in g if o is not l])
@@ -709,7 +790,7 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
         page_lines = [l for l in pg["lines"] if l.kind not in ("header", "title")]
         # two-column check
         bodies = [l for l in page_lines if l.kind == "body"]
-        mid = (left + right) / 2
+        mid = pg["gutter"] or (left + right) / 2
         narrow = [l for l in bodies if (l.x1 - l.x0) < 0.6 * text_w]
         two_col = len(bodies) > 10 and len(narrow) > 0.6 * len(bodies)
         regions = pg["regions"]
@@ -720,6 +801,9 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
                     continue
                 x0, y0, x1, y1 = r["bbox"]
                 cy = (l.top + l.bottom) / 2
+                rside, lside = side(x0 + 4, x1 - 4, pg["gutter"]), side(l.x0, l.x1, pg["gutter"])
+                if rside and lside and rside != lside:
+                    continue          # region and line are in different columns
                 if y0 - 1 <= cy <= y1 + 1 and (r["kind"] != "equation" or x0 - 2 <= l.x0 <= x1 + 40):
                     return r
             return None
@@ -794,7 +878,7 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
             else:
                 same_page = last_line.page == l.page
                 gap = l.top - last_line.bottom if same_page else 0
-                prev_short = last_line.x1 < right - 0.06 * text_w
+                prev_short = last_line.x1 < last_line.cr - 0.06 * (last_line.cr - last_line.cl)
                 if same_page and gap > 0.55 * body_size:
                     new_para = True
                 elif prev_short and re.search(r"[.:?!]\W*$", last_line.text):
