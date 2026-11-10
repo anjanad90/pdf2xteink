@@ -14,7 +14,7 @@ What it does
   - Leaves a short "see Figure N" marker in the text where each figure was.
 
 Usage
-  pip install pdfplumber pillow numpy
+  pip install pdfplumber pillow numpy wordfreq   # wordfreq optional (de-hyphenation)
   python pdf2xteink.py paper.pdf                 # writes paper.epub next to it
   python pdf2xteink.py paper.pdf -o out.epub --zoom 1.5 --debug-dir debug/
 
@@ -50,7 +50,8 @@ MATH_FONT_HINTS = ("CMMI", "CMSY", "CMEX", "CMR", "CMBX", "MSBM", "MSAM",
                    "CambriaMath", "Math", "Symbol", "STIX", "rsfs", "EUSM", "EUFM")
 BOLD_HINTS = ("Bold", "Medi", "Semibold", "Black", "Heavy", "CMBX", "-B")
 ITALIC_HINTS = ("Ital", "Oblique", "-It", "CMTI")
-CAPTION_RE = re.compile(r"^(Figure|Fig\.|Table|Tab\.)\s*(\d+)\s*[:.]", re.I)
+# "Figure 3:", "Fig. 3.", "FIGURE 3.", "TABLE IV" (IEEE: number alone, title on the next line)
+CAPTION_RE = re.compile(r"^(Figure|Fig\.?|Table|Tab\.)\s*(\d+|[IVX]+)(?:\s*[:.|]|\s*$)", re.I)
 EQNUM_RE = re.compile(r"\((\d+[a-z]?)\)\s*$")
 HEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+){0,3})\.?\s+\S")
 REF_START_RE = re.compile(r"^\[\d+\]")
@@ -59,6 +60,23 @@ CID_MAP = {"(cid:80)": "∑", "(cid:88)": "∑", "(cid:81)": "∏", "(cid:89)": 
            "(cid:2)": "[", "(cid:3)": "]", "(cid:32)": "(", "(cid:33)": ")"}
 LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi",
              "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"}
+
+
+def roman_to_int(s):
+    vals = {"I": 1, "V": 5, "X": 10, "L": 50}
+    total, prev = 0, 0
+    for ch in reversed(s.upper()):
+        v = vals[ch]
+        total = total - v if v < prev else total + v
+        prev = max(prev, v)
+    return total
+
+
+def caption_key(m):
+    """(kind, number as str) from a CAPTION_RE match; Roman numerals become Arabic."""
+    kind = "table" if m.group(1).lower().startswith("tab") else "figure"
+    n = m.group(2)
+    return kind, n if n.isdigit() else str(roman_to_int(n))
 
 
 def short_font(name):
@@ -352,8 +370,8 @@ def analyse(pdf):
             if (mf >= 0.45 and (indented or EQNUM_RE.search(t))) or (mf >= 0.85 and nchar >= 12) or \
                     (EQNUM_RE.search(t) and indented and ln.math_fraction() > 0.15):
                 ln.kind = "math"
-            elif CAPTION_RE.match(t) and abs(s - body_size) < 1.0:
-                ln.kind = "caption"
+            elif CAPTION_RE.match(t) and 0.7 * body_size <= s < body_size + 1.0:
+                ln.kind = "caption"          # captions are often set smaller than body text
             elif (s >= body_size - 0.5 and ln.bold_fraction() > 0.8 and len(t) < 90
                   and (HEADING_NUM_RE.match(t) or s > body_size + 1.2)):
                 ln.kind = "heading"
@@ -376,6 +394,19 @@ def analyse(pdf):
             near = [o for o in lines if o is not ln and o.kind == "body"
                     and (abs(o.top - ln.bottom) < 1.6 * body_size or abs(ln.top - o.bottom) < 1.6 * body_size)]
             ln.kind = "body" if near else "other"
+        # a caption starts its own block: a same-size text line just above it in the
+        # same column means it is a wrapped body line ("... as shown in" / "Figure 8.")
+        for ln in lines:
+            if ln.kind != "caption":
+                continue
+            s = ln.size()
+            for o in lines:
+                if o is ln or o.kind not in ("body", "body?") or abs(o.size() - s) > 0.5:
+                    continue
+                if 0 <= ln.top - o.bottom < 0.5 * s and o.x0 < ln.x1 and ln.x0 < o.x1 \
+                        and not re.search(r"[.:!?]\W*$", o.text):
+                    ln.kind = "body"
+                    break
     return pages, body_size, left, right
 
 
@@ -391,23 +422,25 @@ def find_regions(pg, body_size, left, right):
     for i, ln in enumerate(lines):
         if ln.kind != "caption" or id(ln) in used:
             continue
-        m = CAPTION_RE.match(ln.text)
-        kind = "table" if m.group(1).lower().startswith("tab") else "figure"
-        num = m.group(2)
+        kind, num = caption_key(CAPTION_RE.match(ln.text))
         block = [ln]
         last = ln
+        cap_size = ln.size()
         cap_side = side(ln.x0, ln.x1, pg["gutter"])
         for nxt in lines[i + 1:]:
-            # continuation lines come from the caption's own column; a full-width
-            # caption's short last line starts at the caption's left edge
+            # continuation lines come from the caption's own column, or start at the
+            # caption's left edge (a full-width caption's short last line)
             nside = side(nxt.x0, nxt.x1, pg["gutter"])
-            if nside != cap_side and not (cap_side == 0 and abs(nxt.x0 - ln.x0) < 15):
+            if nside != cap_side and abs(nxt.x0 - ln.x0) >= 15:
                 continue
-            if nxt.kind in ("body", "body?") and nxt.top - last.bottom < 0.6 * body_size \
-                    and abs(nxt.size() - body_size) < 0.8:
+            # similar size (IEEE small-caps titles are ~80% of the label), word-sized
+            # gaps only (table header rows have wide gaps)
+            if nxt.kind in ("body", "body?", "other") and nxt.top - last.bottom < 0.6 * cap_size \
+                    and abs(nxt.size() - cap_size) <= 0.25 * cap_size \
+                    and nxt.max_word_gap() < 1.3 * cap_size and id(nxt) not in used:
                 block.append(nxt)
                 last = nxt
-            elif nxt.top > last.bottom + 0.6 * body_size:
+            elif nxt.top > last.bottom + 0.6 * cap_size:
                 break
         for b in block:
             b.kind = "caption"
@@ -607,22 +640,72 @@ def words_to_html(words):
     return "".join(res)
 
 
-VOCAB = set()
+try:
+    from wordfreq import zipf_frequency
+except ImportError:              # optional: without it only the paper's own words are used
+    zipf_frequency = None
+
+VOCAB = set()          # words seen unhyphenated in this paper (filled by build_vocab)
+HYPHENATED = set()     # words seen with an internal hyphen mid-line, e.g. "multi-task"
+HYPH_END = re.compile(r"([A-Za-z]+)[-‐‑­]((?:</[a-z]+>)*)$")
+WORD_START = re.compile(r"^((?:<[a-z]+>)*)([A-Za-z0-9]+)")
+
+
+def build_vocab(pages):
+    VOCAB.clear()
+    HYPHENATED.clear()
+    for pg in pages:
+        for ln in pg["lines"]:
+            t = re.sub(r"[-‐‑­]\s*$", "", ln.text)       # drop the line-end fragment's hyphen
+            words = t.split()
+            for i, w in enumerate(words):
+                for h in re.findall(r"[A-Za-z]+[-‐‑][A-Za-z]+", w):
+                    HYPHENATED.add(re.sub(r"[‐‑]", "-", h.lower()))
+                if 0 < i < len(words) - 1:      # first/last words may be line-break fragments
+                    VOCAB.update(x.lower() for x in re.findall(r"[A-Za-z]+", w) if "-" not in w)
+
+
+def is_word(w):
+    return zipf_frequency is not None and zipf_frequency(w, "en") >= 1.0
+
+
+def join_hyphen(left, right):
+    """Decide a line-end hyphen: True = it only splits a word (remove it),
+    False = it is a real hyphen (keep it)."""
+    if right[0].isdigit():
+        return False                          # ResNet-101
+    joined, hyph = (left + right).lower(), f"{left}-{right}".lower()
+    if hyph in HYPHENATED:
+        return False                          # the paper writes "multi-task" elsewhere
+    if joined in VOCAB:
+        return True                           # the paper writes "GNNexplainer", "PASCAL" elsewhere
+    if right[0].isupper() or any(c.isupper() for c in left[1:]):
+        return False                          # R-CNN, EfficientNet-B0
+    if is_word(joined):
+        return True                           # convolu-tional, classi-fication
+    if zipf_frequency is None:
+        return False
+    # unknown joined word: a fragment that is not a word means a split word
+    # (microcalci-fications); two real words means a compound (pre-trained)
+    return not (is_word(left.lower()) and is_word(right.lower()))
 
 
 def join_lines_html(lines, body_size):
-    """Join line HTML fragments, removing end-of-line hyphenation when the joined
-    word appears unhyphenated elsewhere in the paper (otherwise keep the hyphen)."""
+    """Join line HTML fragments. A line-end hyphen is removed when it only splits a
+    word; a real hyphen is kept and the lines are joined without a space."""
     parts = []
     for ln in lines:
         h = words_to_html(ln.words(body_size)).strip()
         if parts:
             prev = parts[-1]
-            m = re.search(r"([A-Za-z]+)-$", prev)
-            n = re.match(r"^([a-z]+)", h)
-            joined = (m.group(1) + n.group(1)).lower() if (m and n) else ""
-            if m and n and (joined in VOCAB or not VOCAB) and not re.search(r"[A-Z]", m.group(1)):
-                parts[-1] = prev[:-1]
+            m = HYPH_END.search(prev)
+            n = WORD_START.match(h)
+            if m and n:
+                in_compound = re.search(r"[-‐‑]$", prev[:m.start()])   # state-of- / the-art
+                if not in_compound and join_hyphen(m.group(1), n.group(2)):
+                    parts[-1] = prev[:m.start()] + m.group(1) + m.group(2)
+                else:
+                    parts[-1] = prev[:m.start()] + m.group(1) + "-" + m.group(2)
                 parts.append(h)
                 continue
             parts.append(" ")
@@ -631,19 +714,16 @@ def join_lines_html(lines, body_size):
 
 
 def link_refs(html_text, known):
-    def fig(m):
-        key = ("figure", m.group(2))
-        if key in known:
-            return f'<a href="{known[key]}">{m.group(0)}</a>'
-        return m.group(0)
-
-    def tab(m):
-        key = ("table", m.group(2))
-        if key in known:
-            return f'<a href="{known[key]}">{m.group(0)}</a>'
-        return m.group(0)
-    html_text = re.sub(r"\b(Fig\.|Figure|Figs\.)\s?(\d+)", fig, html_text)
-    html_text = re.sub(r"\b(Tables?|Tab\.)\s?(\d+)", tab, html_text)
+    def link(kind):
+        def sub(m):
+            n = m.group(2)
+            key = (kind, n if n.isdigit() else str(roman_to_int(n)))
+            if key in known:
+                return f'<a href="{known[key]}">{m.group(0)}</a>'
+            return m.group(0)
+        return sub
+    html_text = re.sub(r"\b(Fig\.|Figure|Figs\.|FIGURE)\s?(\d+)", link("figure"), html_text)
+    html_text = re.sub(r"\b(Tables?|Tab\.|TABLE)\s?(\d+|[IVX]+\b)", link("table"), html_text)
     return html_text
 
 
@@ -653,18 +733,25 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
     pages, body_size, left, right = analyse(pdf)
     text_w = right - left
 
-    # vocabulary for de-hyphenation
-    VOCAB.clear()
-    for pg in pages:
-        for ln in pg["lines"]:
-            for w in re.findall(r"[A-Za-z]+", ln.text):
-                VOCAB.add(w.lower())
+    build_vocab(pages)               # vocabulary for de-hyphenation
 
     # regions per page
     all_regions = []
     for pg in pages:
         pg["regions"] = find_regions(pg, body_size, left, right)
         all_regions += pg["regions"]
+    # one figure/table per number: keep the first one that has a box
+    best = {}
+    for r in all_regions:
+        if r["kind"] != "equation":
+            k = (r["kind"], r["num"])
+            if k not in best or (best[k]["bbox"] is None and r["bbox"] is not None):
+                best[k] = r
+    dupes = {id(r) for r in all_regions if r["kind"] != "equation" and best[(r["kind"], r["num"])] is not r}
+    if dupes:
+        all_regions = [r for r in all_regions if id(r) not in dupes]
+        for pg in pages:
+            pg["regions"] = [r for r in pg["regions"] if id(r) not in dupes]
 
     # title / authors from page 1 (largest text)
     p1 = pages[0]["lines"]
