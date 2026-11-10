@@ -1026,9 +1026,45 @@ def xy_panels(img, min_frac=0.15, max_panels=6):
                 best = (max(gaps), boxes)
         return best[1] if best else None
 
+    def leaves(b, depth=0):
+        parts = cut(b) if depth < 4 else None
+        if not parts:
+            return [b]
+        return [q for p in parts for q in leaves(p, depth + 1)]
+
+    def grid_order(boxes):
+        """Boxes in reading order if they form a regular rows x columns grid (one box
+        per cell, rows and columns aligned), else None."""
+        def clusters(vals, tol):
+            groups = []
+            for v in sorted(vals):
+                if groups and v - groups[-1][-1] <= tol:
+                    groups[-1].append(v)
+                else:
+                    groups.append([v])
+            return [sum(g) / len(g) for g in groups]
+        H, W = ink.shape
+        cy = [(q[1] + q[3]) / 2 for q in boxes]
+        cx = [(q[0] + q[2]) / 2 for q in boxes]
+        rows, cols = clusters(cy, 0.15 * H), clusters(cx, 0.15 * W)
+        if len(rows) * len(cols) != len(boxes) or len(rows) < 2 or len(cols) < 2:
+            return None
+        cell = {}
+        for q, y, x in zip(boxes, cy, cx):
+            k = (min(range(len(rows)), key=lambda i: abs(rows[i] - y)), min(range(len(cols)), key=lambda j: abs(cols[j] - x)))
+            if k in cell:
+                return None
+            cell[k] = q
+        return [cell[k] for k in sorted(cell)]
+
     panels = [tight((0, 0, ink.shape[1], ink.shape[0]))]
     if panels[0] is None:
         return None
+    # a regular grid of small panels (3x2 photos, each under min_frac) is still clean
+    grid = None
+    found = leaves(panels[0])
+    if 4 <= len(found) <= max_panels and all(area(q) >= 0.05 * total for q in found):
+        grid = grid_order(found)
     changed = True
     while changed:                              # refine while the result stays clean
         changed = False
@@ -1040,6 +1076,8 @@ def xy_panels(img, min_frac=0.15, max_panels=6):
             if len(trial) <= max_panels and all(area(q) >= min_frac * total for q in trial):
                 panels, changed = trial, True
                 break
+    if grid and len(grid) > len(panels):
+        panels = grid
     return panels if len(panels) >= 2 else None
 
 
