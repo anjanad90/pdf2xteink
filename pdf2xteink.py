@@ -5,10 +5,12 @@ small e-ink reader (Xteink X4 Pro, 480 x 800 portrait).
 What it does
   - Rebuilds the text as reflowable paragraphs, split into chapters at the
     paper's top-level sections (subsections become headings in the chapter).
-  - Crops every figure and table from the PDF as an image, turns it into an
-    e-ink friendly grayscale image, and gives each one its own chapter so the
-    table of contents can jump to it. Large figures get a rotated full view
-    plus screen-sized zoomed tiles.
+  - Crops every figure and table from the PDF as an e-ink friendly grayscale
+    image and gives each one its own chapter (so the table of contents can jump
+    to it): a caption page, then the whole figure on one screen (rotated when it
+    is wider than tall), then, with --figures panels (default), one screen per
+    panel when the figure splits cleanly into 2-6 panels. Tables that are really
+    prose or code listings are kept as text.
   - Crops display equations (the numbered ones) as images, so the math is not
     garbled by text extraction.
   - Leaves a short "see Figure N" marker in the text where each figure was.
@@ -16,7 +18,7 @@ What it does
 Usage
   pip install pdfplumber pillow numpy wordfreq   # wordfreq optional (de-hyphenation)
   python pdf2xteink.py paper.pdf                 # writes paper.epub next to it
-  python pdf2xteink.py paper.pdf -o out.epub --zoom 1.5 --debug-dir debug/
+  python pdf2xteink.py paper.pdf -o out.epub --figures simple --debug-dir debug/
 
 Limits (v0)
   - Tuned for single-column papers (arXiv/LaTeX style). Two-column papers get a
@@ -29,7 +31,6 @@ Limits (v0)
 import argparse
 import html
 import io
-import math
 import os
 import re
 import statistics
@@ -46,12 +47,12 @@ from PIL import Image, ImageFilter, ImageOps
 
 # ---------------------------------------------------------------- settings
 SCREEN_W, SCREEN_H = 480, 800        # X4 Pro portrait, pixels
-DEVICE_PPI = 220                      # X4 Pro panel density
 PT_PER_IN = 72
 MATH_FONT_HINTS = ("CMMI", "CMSY", "CMEX", "CMR", "CMBX", "MSBM", "MSAM",
                    "CambriaMath", "Math", "Symbol", "STIX", "rsfs", "EUSM", "EUFM")
 BOLD_HINTS = ("Bold", "Medi", "Semibold", "Black", "Heavy", "CMBX", "SFBX", "-B")
 ITALIC_HINTS = ("Ital", "Oblique", "-It", "CMTI")
+MONO_HINTS = ("Courier", "Mono", "CMTT", "SFTT", "Inconsolata", "Consolas", "Menlo", "LMTypewriter", "Typewriter")
 # "Figure 3:", "Fig. 3.", "FIGURE 3.", "TABLE IV" (IEEE: number alone, title on the next line)
 CAPTION_RE = re.compile(r"^(Figure|Fig\.?|Table|Tab\.)\s*(\d+|[IVX]+)(?:\s*[:.|]|\s*$)", re.I)
 EQNUM_RE = re.compile(r"\((\d+[a-z]?)\)\s*$")
@@ -642,6 +643,10 @@ def find_regions(pg, body_size, left, right, prefer=None, votes=None):
             b.cap_side = cap_side
         hdr_bottom = max([l.bottom for l in lines if l.kind == "header" and l.top < pg["h"] / 2],
                          default=0.05 * pg["h"])
+        # a horizontal rule right under the running header belongs to the header
+        hdr_bottom = max([hdr_bottom] + [o["bottom"] for o in graphics
+                                         if o["bottom"] - o["top"] < 2 and o["x1"] - o["x0"] > 0.8 * (right - left)
+                                         and o["top"] < 0.12 * pg["h"] and o["top"] - hdr_bottom < 12])
         ftr_top = min([l.top for l in lines if l.kind == "header" and l.top > pg["h"] / 2],
                       default=0.95 * pg["h"])
         block_ids = {id(b) for b in block}
@@ -704,11 +709,25 @@ def find_regions(pg, body_size, left, right, prefer=None, votes=None):
                     best, what = max(d, 0), "content"
             return what, best
 
+        def frame(s, above):
+            """A drawn frame (box around a listing or prompt) starting right at the
+            caption: the content is everything inside it, prose-like or not."""
+            x0, x1 = xspan(s)
+            for o in graphics:
+                w, h = o["x1"] - o["x0"], o["bottom"] - o["top"]
+                if w < 0.5 * (x1 - x0) or h < 3 * cap_size or o["x0"] < x0 - 6 or o["x1"] > x1 + 6:
+                    continue
+                gap = cap_top - o["bottom"] if above else o["top"] - cap_bot
+                if -1 <= gap < 1.5 * cap_size:
+                    return o
+            return None
+
         def box(s, above):
             x0, x1 = xspan(s)
+            f = frame(s, above)
             if above:
-                return x0, bound_above(s), x1, cap_top - 1
-            return x0, cap_bot + 1, x1, bound_below(s)
+                return x0, min(bound_above(s), f["top"] - 1) if f else bound_above(s), x1, cap_top - 1
+            return x0, cap_bot + 1, x1, max(bound_below(s), f["bottom"] + 1) if f else bound_below(s)
 
         # figures normally sit above their caption and tables below, but styles differ
         # (CVPR puts table captions underneath): go the other way when running text
@@ -754,6 +773,23 @@ def find_regions(pg, body_size, left, right, prefer=None, votes=None):
     for l in lines:
         if l.kind in ("math", "other", "body", "body?") and inside(l):
             l.kind = "infig"
+
+    # tables whose content is prose or a code listing are kept as text, not cropped
+    for r in regions:
+        if r["kind"] != "table" or r["bbox"] is None:
+            continue
+        x0, y0, x1, y1 = r["bbox"]
+        content = [l for l in lines if l.kind == "infig" and y0 - 1 <= (l.top + l.bottom) / 2 <= y1 + 1
+                   and x0 - 1 <= (l.x0 + l.x1) / 2 <= x1 + 1]
+        r["text_lines"] = None
+        if len(content) < 3:
+            continue
+        wide = sum(1 for l in content if l.max_word_gap() > 1.5 * l.size())
+        mono = sum(1 for l in content if l.font_fraction(lambda f: any(h in f for h in MONO_HINTS)) > 0.5)
+        prose = sum(1 for l in content if l.plain_word_run() >= 3)
+        if wide <= 0.1 * len(content) and (mono > 0.5 * len(content) or prose > 0.4 * len(content)):
+            r["text_lines"] = content
+            r["code"] = mono > 0.5 * len(content)
 
     # display equations: group consecutive math lines
     math_lines = sorted([l for l in lines if l.kind == "math"], key=lambda l: l.top)
@@ -847,19 +883,151 @@ def fit(img, w, h):
     return img
 
 
-def tiles(img, tw, th, overlap=0.08):
-    """Cut an image into tw x th tiles with some overlap. Returns list of (r, c, tile)."""
-    sx = max(1, math.ceil((img.width - tw * overlap) / (tw * (1 - overlap))))
-    sy = max(1, math.ceil((img.height - th * overlap) / (th * (1 - overlap))))
-    stepx = (img.width - tw) / (sx - 1) if sx > 1 else 0
-    stepy = (img.height - th) / (sy - 1) if sy > 1 else 0
-    out = []
-    for r in range(sy):
-        for c in range(sx):
-            x = round(c * stepx)
-            y = round(r * stepy)
-            out.append((r + 1, c + 1, sy, sx, img.crop((x, y, min(img.width, x + tw), min(img.height, y + th)))))
-    return out
+INK = 240                # gray level below which a pixel counts as ink (gutters are whiter)
+
+
+def ink_box(img, thresh=INK):
+    """Bounding box (x0, y0, x1, y1) of the ink in a grayscale image, or None."""
+    a = np.asarray(img) < thresh
+    if not a.any():
+        return None
+    ys, xs = np.where(a)
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def screen_image(page, bbox_pt):
+    """Render a PDF box for one 480x800 screen: rotated when wider than tall, rendered
+    at the resolution that fills the screen (with 1.5x oversampling), trimmed, e-ink
+    contrast. Returns (image, rotated)."""
+    w, h = bbox_pt[2] - bbox_pt[0], bbox_pt[3] - bbox_pt[1]
+    rotated = w > h
+    fill = min(SCREEN_W / h, SCREEN_H / w) if rotated else min(SCREEN_W / w, SCREEN_H / h)
+    img = render_crop(page, (bbox_pt[0] - 2, bbox_pt[1] - 2, bbox_pt[2] + 2, bbox_pt[3] + 2),
+                      min(max(1.5 * fill, 2.0), 12.0))
+    img = eink(trim_white(img))
+    if rotated:
+        img = img.rotate(90, expand=True)       # reader turns the device clockwise
+    return fit(img, SCREEN_W, SCREEN_H), rotated
+
+
+def page_image_html(src, label, rotated):
+    note = f"{esc(label)}" + (" (rotated: turn the reader clockwise)" if rotated else "")
+    return (f"<p class='pb note'>{note}</p>"
+            f"<div class='img'><img src='{src}' alt='{esc(label)}'/></div>")
+
+
+def xy_panels(img, min_frac=0.15, max_panels=6):
+    """Split a figure into panels with a recursive XY-cut on white gutters.
+    Returns panel boxes in reading order (pixels of img), or None unless the result
+    is 2..max_panels clean panels each covering at least min_frac of the figure.
+    Thin strips (sub-labels like "(a) ...", axis titles) are merged into the
+    neighbouring panel before counting."""
+    ink = np.asarray(img) < INK
+    total = ink.shape[0] * ink.shape[1]
+
+    def tight(b):
+        x0, y0, x1, y1 = b
+        sub = ink[y0:y1, x0:x1]
+        if not sub.any():
+            return None
+        ys, xs = np.where(sub)
+        return x0 + int(xs.min()), y0 + int(ys.min()), x0 + int(xs.max()) + 1, y0 + int(ys.max()) + 1
+
+    def area(b):
+        return (b[2] - b[0]) * (b[3] - b[1])
+
+    def cut(b):
+        """Parts of box b along the axis with the widest white gutter, or None."""
+        best = None
+        for axis in (0, 1):                     # 0: cut between rows, 1: between columns
+            x0, y0, x1, y1 = b
+            prof = ink[y0:y1, x0:x1].any(axis=1 - axis)
+            n = len(prof)
+            min_gap = max(3, int(0.01 * n))
+            segs, gaps, start, i = [], [], 0, 0
+            while i < n:
+                if not prof[i]:
+                    j = i
+                    while j < n and not prof[j]:
+                        j += 1
+                    if i > 0 and j < n and j - i >= min_gap:
+                        segs.append((start, i))
+                        gaps.append(j - i)
+                        start = j
+                    i = j
+                else:
+                    i += 1
+            segs.append((start, n))
+            if len(segs) < 2:
+                continue
+            # merge thin strips into the neighbour across the narrower gutter
+            while len(segs) > 1:
+                k = min(range(len(segs)), key=lambda k: segs[k][1] - segs[k][0])
+                if segs[k][1] - segs[k][0] >= 0.12 * n:
+                    break
+                if k == 0 or (k < len(segs) - 1 and gaps[k] < gaps[k - 1]):
+                    segs[k:k + 2] = [(segs[k][0], segs[k + 1][1])]
+                    del gaps[k]
+                else:
+                    segs[k - 1:k + 1] = [(segs[k - 1][0], segs[k][1])]
+                    del gaps[k - 1]
+            if len(segs) < 2:
+                continue
+            boxes = [tight((x0, y0 + s, x1, y0 + e) if axis == 0 else (x0 + s, y0, x0 + e, y1)) for s, e in segs]
+            boxes = [q for q in boxes if q]
+            if len(boxes) >= 2 and (best is None or max(gaps) > best[0]):
+                best = (max(gaps), boxes)
+        return best[1] if best else None
+
+    panels = [tight((0, 0, ink.shape[1], ink.shape[0]))]
+    if panels[0] is None:
+        return None
+    changed = True
+    while changed:                              # refine while the result stays clean
+        changed = False
+        for idx in sorted(range(len(panels)), key=lambda i: -area(panels[i])):
+            parts = cut(panels[idx])
+            if not parts:
+                continue
+            trial = panels[:idx] + parts + panels[idx + 1:]
+            if len(trial) <= max_panels and all(area(q) >= min_frac * total for q in trial):
+                panels, changed = trial, True
+                break
+    return panels if len(panels) >= 2 else None
+
+
+def save_panel_debug(img, panels, path):
+    """Debug picture: the figure with its panel boxes numbered."""
+    from PIL import ImageDraw
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    rgb = img.convert("RGB")
+    d = ImageDraw.Draw(rgb)
+    for i, (x0, y0, x1, y1) in enumerate(panels, 1):
+        d.rectangle([x0, y0, x1 - 1, y1 - 1], outline=(220, 0, 0), width=3)
+        d.rectangle([x0, y0, x0 + 22, y0 + 18], fill=(220, 0, 0))
+        d.text((x0 + 6, y0 + 3), str(i), fill=(255, 255, 255))
+    rgb.save(path)
+
+
+def text_table_html(lines, code, body_size):
+    """A listing/prompt "table" as text: code keeps its lines and indentation, prose
+    is joined into paragraphs (break after a short line, at "(n)" items, or a gap)."""
+    lines = sorted(lines, key=lambda l: l.top)
+    left = min(l.x0 for l in lines)
+    right = max(l.x1 for l in lines)
+    if code:
+        rows = [" " * max(0, round((l.x0 - left) / (0.5 * l.size()))) + l.text for l in lines]
+        return "<pre class='code'>" + esc("\n".join(rows)) + "</pre>"
+    paras, cur, prev = [], [], None
+    for l in lines:
+        if prev is not None and (prev.x1 < right - 0.15 * (right - left) or re.match(r"^\(\d+\)", l.text)
+                                 or l.top - prev.bottom > 0.6 * l.size()):
+            paras.append(cur)
+            cur = []
+        cur.append(l)
+        prev = l
+    paras.append(cur)
+    return "\n".join(f"<p class='listing'>{join_lines_html(p, body_size)}</p>" for p in paras if p)
 
 
 def to_jpeg(img):
@@ -1051,7 +1219,7 @@ def link_refs(html_text, known):
 
 
 # ---------------------------------------------------------------- main build
-def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=20, max_scale=4.5):
+def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
     pdf = pdfplumber.open(pdf_path)
     pages, body_size, left, right = analyse(pdf)
     text_w = right - left
@@ -1088,8 +1256,6 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
     fig_chapters = []      # (key, file, title, html)
     known = {}
     eq_imgs = {}
-    base_scale = DEVICE_PPI / PT_PER_IN * zoom
-
     def save(img, name):
         if dither:
             img = dither4(img)
@@ -1122,43 +1288,35 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
                                  f"<p class='note'>This {r['kind']} is printed as text in the paper; "
                                  f"see the text where it is mentioned.</p>"))
             continue
-        x0, y0, x1, y1 = r["bbox"]
-        inner = [c["size"] for c in page_chars(page) if x0 <= c["x0"] <= x1 and y0 <= c["top"] <= y1
-                 and c["text"].strip()]
-        if inner:
-            small_text = float(np.percentile(inner, 25))
-            scale = min(max(text_px / small_text, 1.6), max_scale)
-        else:
-            scale = base_scale
-        r["scale"] = scale
-        full = trim_white(render_crop(page, r["bbox"], scale))
-        full = eink(full)
         stem = f"img/{r['kind']}{r['num']}"
-        parts = [f"<h1>{label}</h1>", f"<p class='cap'>{cap_html}</p>"]
-        overview = fit(full, SCREEN_W, SCREEN_H)
-        parts.append(f"<div class='img'><img src='{save(overview, stem + '_overview.jpg')}' alt='{label}'/></div>")
-        wide = full.width > 1.15 * full.height
-        if wide:
-            rot = full.rotate(90, expand=True)
-            rot_fit = fit(rot, SCREEN_W, SCREEN_H)
-            if rot_fit.width * rot_fit.height > overview.width * overview.height * 1.3:
-                parts.append("<p class='pb note'>Rotated view: turn the reader clockwise.</p>")
-                parts.append(f"<div class='img'><img src='{save(rot_fit, stem + '_rotated.jpg')}' "
-                             f"alt='{label} rotated'/></div>")
-        if full.width > SCREEN_W or full.height > SCREEN_H:
-            # pick the tile orientation that needs fewer screens
-            portrait = tiles(full, SCREEN_W, SCREEN_H)
-            land_src = full.rotate(90, expand=True)
-            landscape = tiles(land_src, SCREEN_W, SCREEN_H)
-            use_land = len(landscape) < len(portrait)
-            tl = landscape if use_land else portrait
-            if len(tl) > 1:
-                how = "rotated, turn the reader clockwise" if use_land else "reading order left to right, top to bottom"
-                parts.append(f"<p class='pb note'>Zoomed in: {len(tl)} parts ({how}).</p>")
-                for rr, cc, ny, nx, t in tl:
-                    n = f"{stem}_part_{rr}_{cc}.jpg"
-                    parts.append(f"<p class='pb note'>{label}, part {(rr - 1) * nx + cc} of {len(tl)}</p>"
-                                 f"<div class='img'><img src='{save(t, n)}' alt='{label} part'/></div>")
+        parts = [f"<h1>{label}</h1>", f"<p class='cap'>{cap_html}</p>"]       # caption page
+        if r.get("text_lines"):
+            # a prose/code listing set as a table: keep it as text
+            parts.append(text_table_html(r["text_lines"], r.get("code"), body_size))
+            fig_chapters.append((key, fname, f"{label}: {cap_short}", "\n".join(parts)))
+            continue
+        # content box in PDF points, tightened to the ink
+        lo_scale = 2.0
+        lo = render_crop(page, r["bbox"], lo_scale)
+        tb = ink_box(lo)
+        bx0, by0 = max(0.0, r["bbox"][0]), max(0.0, r["bbox"][1])
+        content = r["bbox"] if tb is None else (bx0 + tb[0] / lo_scale, by0 + tb[1] / lo_scale,
+                                                bx0 + tb[2] / lo_scale, by0 + tb[3] / lo_scale)
+        img, rotated = screen_image(page, content)
+        parts.append(page_image_html(save(img, stem + ".jpg"), label, rotated))
+        panels = None
+        if figures == "panels" and r["kind"] == "figure" and tb is not None:
+            panels = xy_panels(lo.crop(tb))
+        if panels:
+            for i, (px0, py0, px1, py1) in enumerate(panels, 1):
+                pb = (content[0] + px0 / lo_scale, content[1] + py0 / lo_scale,
+                      content[0] + px1 / lo_scale, content[1] + py1 / lo_scale)
+                pimg, prot = screen_image(page, pb)
+                parts.append(page_image_html(save(pimg, f"{stem}_panel{i}.jpg"),
+                                             f"{label}, panel {i} of {len(panels)}", prot))
+            if debug_dir:
+                save_panel_debug(lo.crop(tb), panels, os.path.join(debug_dir, f"{r['kind']}{r['num']}_panels.png"))
+        r["panels"] = len(panels) if panels else 0
         fig_chapters.append((key, fname, f"{label}: {cap_short}", "\n".join(parts)))
 
     # ---------- text flow
@@ -1327,6 +1485,7 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
 
     write_epub(out_path, title, chapters, fig_chapters, images)
     return {"chapters": len(chapters), "figures": sum(1 for k in known if k[0] == "figure"),
+            "panels": sum(r.get("panels", 0) for r in all_regions),
             "tables": sum(1 for k in known if k[0] == "table"), "equations": len(eq_imgs),
             "images": len(images)}
 
@@ -1343,7 +1502,9 @@ p.note{font-size:.8em;font-style:italic}
 p.figref{font-size:.85em;font-style:italic;margin:.4em 0 .8em}
 .pb{page-break-before:always}
 div.img{text-align:center;margin:.4em 0}
-div.img img{max-width:100%;max-height:95vh}
+div.img img{max-width:100%;max-height:92vh}
+p.listing{font-size:.85em;margin:0 0 .4em}
+pre.code{font-family:monospace;font-size:.75em;white-space:pre-wrap;margin:.4em 0}
 div.eq{text-align:center;margin:.5em 0}
 div.eq img{max-width:100%}
 .eqn{font-size:.85em;margin-left:.4em}
@@ -1436,10 +1597,9 @@ def main():
     ap.add_argument("pdf", nargs="+")
     ap.add_argument("-o", "--out", help="output .epub (one PDF only; default: next to the PDF)")
     ap.add_argument("--out-dir", help="write each EPUB into this folder instead of next to its PDF")
-    ap.add_argument("--zoom", type=float, default=1.0,
-                    help="magnification for figures without text; 1.0 = printed size on a 220 ppi screen")
-    ap.add_argument("--text-px", type=int, default=20,
-                    help="target height in pixels for small text inside figures when zoomed (default 20)")
+    ap.add_argument("--figures", choices=("simple", "panels"), default="panels",
+                    help="simple: caption page + one full-figure page; panels (default): also one page "
+                         "per panel when a figure splits cleanly into 2-6 panels")
     ap.add_argument("--dither", action="store_true", help="4-level gray dithering for images")
     ap.add_argument("--debug-dir", help="also save every image as PNG here for checking")
     a = ap.parse_args()
@@ -1454,8 +1614,7 @@ def main():
         part = out + ".part"     # finished files only appear under the final name (calibre auto-add)
         print(f"converting {pdf_path}")
         try:
-            stats = convert(pdf_path, part, zoom=a.zoom, dither=a.dither, debug_dir=a.debug_dir,
-                            text_px=a.text_px)
+            stats = convert(pdf_path, part, dither=a.dither, debug_dir=a.debug_dir, figures=a.figures)
             os.replace(part, out)
             print(f"  wrote {out}: {stats}")
         except Exception:
