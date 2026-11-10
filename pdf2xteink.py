@@ -507,12 +507,67 @@ def analyse(pdf):
 
 
 # ---------------------------------------------------------------- regions
-def find_regions(pg, body_size, left, right):
-    """Figures/tables (from captions) and display equations on one page."""
+def find_all_regions(pages, body_size, left, right):
+    """find_regions for every page. Caption placement is consistent within a paper,
+    so a dry run first collects the clear cases (running text on one side of the
+    caption, figure/table content on the other); ambiguous captions then follow the
+    majority for their kind."""
+    saved = {id(l): l.kind for pg in pages for l in pg["lines"]}
+    votes = []
+    for pg in pages:
+        find_regions(pg, body_size, left, right, votes=votes)
+    for pg in pages:                         # undo the dry run
+        for l in pg["lines"]:
+            l.kind = saved[id(l)]
+            if hasattr(l, "cap_side"):
+                del l.cap_side
+    prefer = {}
+    for kind in ("figure", "table"):
+        v = [above for k, above in votes if k == kind]
+        if v:
+            prefer[kind] = sum(v) * 2 >= len(v)
+    for pg in pages:
+        pg["regions"] = find_regions(pg, body_size, left, right, prefer=prefer)
+
+
+def find_regions(pg, body_size, left, right, prefer=None, votes=None):
+    """Figures/tables (from captions) and display equations on one page.
+    prefer: {kind: True if above the caption} for ambiguous captions;
+    votes: list to which clear (kind, above) decisions are appended."""
     lines = pg["lines"]
     regions = []
     used = set()
     flow = [l for l in lines if l.kind in ("body", "heading")]
+    gutter = pg["gutter"]
+    page = pg["page"]
+    graphics = [o for o in page.images + page.rects + page.lines + page.curves
+                if (o["bottom"] - o["top"]) < 0.8 * pg["h"]           # skip page frames
+                and o["x0"] >= -2 and o["x1"] <= pg["w"] + 2]          # and clipped images
+
+    def in_region(o):
+        x0, top, x1, bottom = o
+        return any(r["bbox"] and r["bbox"][0] - 2 <= x0 and x1 <= r["bbox"][2] + 2
+                   and r["bbox"][1] - 2 <= top and bottom <= r["bbox"][3] + 2 for r in regions)
+
+    def crosses_gutter(y0, y1, col_w):
+        """Graphics or non-body text in this band that reach well into both columns
+        (not counting anything already inside another figure/table)."""
+        if gutter is None:
+            return False
+        objs = [(o["x0"], o["top"], o["x1"], o["bottom"]) for o in graphics]
+        objs += [(l.x0, l.top, l.x1, l.bottom) for l in lines if l.kind in ("other", "body?", "math")]
+        reach = 0.15 * col_w
+        return any(x0 < gutter - reach and x1 > gutter + reach and bottom > y0 + 2 and top < y1 - 2
+                   and not in_region((x0, top, x1, bottom)) for x0, top, x1, bottom in objs)
+
+    def is_row(l):
+        """A table row: two or more column-separating gaps (running text has none)."""
+        cs = l.all_chars()
+        return sum(1 for a, b in zip(cs, cs[1:]) if b["x0"] - a["x1"] > 0.8 * l.size()) >= 2
+
+    def col_of(l):
+        # caption lines belong to their caption's column (a garbled line may look wider)
+        return getattr(l, "cap_side", None) if hasattr(l, "cap_side") else side(l.x0, l.x1, gutter)
 
     # caption blocks
     for i, ln in enumerate(lines):
@@ -543,27 +598,103 @@ def find_regions(pg, body_size, left, right):
             used.add(id(b))
         cap_top = min(b.top for b in block)
         cap_bot = max(b.bottom for b in block)
-        others = [l for l in lines if l.kind in ("caption",) and l.top > cap_bot + 1]
-        flow_below = [l for l in flow if l.top > cap_bot + 1 and id(l) not in used]
-        flow_above = [l for l in flow if l.bottom < cap_top - 1 and id(l) not in used]
+        for b in block:
+            b.cap_side = cap_side
         hdr_bottom = max([l.bottom for l in lines if l.kind == "header" and l.top < pg["h"] / 2],
                          default=0.05 * pg["h"])
         ftr_top = min([l.top for l in lines if l.kind == "header" and l.top > pg["h"] / 2],
                       default=0.95 * pg["h"])
-        if kind == "figure":
-            y0 = max([l.bottom for l in flow_above] + [hdr_bottom]) + 2
-            caps_above = [l.bottom for l in lines if l.kind == "caption" and l.bottom < cap_top - 1
-                          and id(l) not in {id(b) for b in block}]
-            if caps_above:
-                y0 = max(y0, max(caps_above) + 2)
-            y1 = cap_top - 1
-        else:
-            y0 = cap_bot + 1
-            stops = [l.top for l in flow_below] + [l.top for l in others] + [ftr_top]
-            y1 = min(stops) - 1
-        region = {"kind": kind, "num": num, "caption_lines": block,
-                  "bbox": (left - 6, y0, right + 6, y1), "top": y0 if kind == "table" else y0,
+        block_ids = {id(b) for b in block}
+
+        def mine(l, s):
+            return s == 0 or col_of(l) in (s, 0)
+
+        def is_text(l):
+            """Running text that bounds a figure/table: a heading, another caption, or
+            a full-width body line (short body lines may be labels inside a figure)."""
+            if id(l) in block_ids:
+                return False
+            return l.kind in ("heading", "caption") or                 (l.kind == "body" and (l.x1 - l.x0) > 0.8 * (l.cr - l.cl) and not is_row(l))
+
+        def xspan(s):
+            if s == 0:
+                return left - 6, right + 6
+            if s < 0:
+                return ln.cl - 6, min(ln.cr + 6, gutter - 1)
+            return max(ln.cl - 6, gutter + 1), ln.cr + 6
+
+        def other_boxes(s):
+            x0, x1 = xspan(s)
+            return [r["bbox"] for r in regions if r["bbox"] and r["bbox"][0] < x1 and r["bbox"][2] > x0]
+
+        def bound_above(s):
+            texts = [l for l in lines if mine(l, s) and is_text(l) and l.bottom < cap_top - 1]
+            y = max([l.bottom for l in texts] + [b[3] for b in other_boxes(s) if b[3] < cap_top]
+                    + [hdr_bottom])
+            # include the rest of that paragraph (a short last line is still text)
+            for l in sorted((l for l in flow if mine(l, s) and l.top > y and l.bottom < cap_top - 1),
+                            key=lambda l: l.top):
+                if l.kind == "body" and l.top - y < 0.7 * l.size():
+                    y = l.bottom
+                else:
+                    break
+            return y + 2
+
+        def bound_below(s):
+            texts = [l.top for l in lines if mine(l, s) and is_text(l) and l.top > cap_bot + 1]
+            return min(texts + [b[1] for b in other_boxes(s) if b[1] > cap_bot] + [ftr_top]) - 2
+
+        def nearest(s, above):
+            """Kind of the nearest thing above/below the caption in its column:
+            'text' (running text), 'content' (graphics or figure/table text) or None."""
+            x0, x1 = xspan(s)
+            best, what = 1e9, None
+            for l in lines:
+                if id(l) in block_ids or l.kind == "header" or not mine(l, s):
+                    continue
+                d = cap_top - l.bottom if above else l.top - cap_bot
+                if 0 <= d < best:
+                    text = l.kind in ("heading", "caption") or (l.kind == "body" and not is_row(l))
+                    best, what = d, ("text" if text else "content")
+            for o in graphics:
+                if o["x1"] < x0 or o["x0"] > x1:
+                    continue
+                d = cap_top - o["bottom"] if above else o["top"] - cap_bot
+                if -1 <= d < best:
+                    best, what = max(d, 0), "content"
+            return what, best
+
+        def box(s, above):
+            x0, x1 = xspan(s)
+            if above:
+                return x0, bound_above(s), x1, cap_top - 1
+            return x0, cap_bot + 1, x1, bound_below(s)
+
+        # figures normally sit above their caption and tables below, but styles differ
+        # (CVPR puts table captions underneath): go the other way when running text
+        # touches the caption on the usual side and figure/table content on the other
+        s = cap_side
+        above = kind == "figure"
+        (usual, d_usual), (other, d_other) = nearest(s, above), nearest(s, not above)
+        if other == "content" and usual == "text":
+            above = not above                # clear case
+            if votes is not None:
+                votes.append((kind, above))
+        elif usual == "content" and other == "text":
+            if votes is not None:
+                votes.append((kind, above))
+        elif prefer and kind in prefer:
+            above = prefer[kind]
+        elif other == "content" and usual == "content" and d_other < d_usual:
+            above = not above
+        bbox = box(s, above)
+        col_w = (ln.cr - ln.cl) if s else (right - left) / 2
+        if s != 0 and crosses_gutter(bbox[1], bbox[3], col_w):
+            s = 0                      # one-column caption under a full-width figure/table
+            bbox = box(0, above)
+        region = {"kind": kind, "num": num, "caption_lines": block, "bbox": bbox,
                   "anchor_y": cap_top, "page": pg["page"].page_number - 1}
+        y0, y1 = bbox[1], bbox[3]
         if y1 - y0 > 12:
             regions.append(region)
         else:
@@ -576,8 +707,8 @@ def find_regions(pg, body_size, left, right):
             if r["bbox"] is None:
                 continue
             x0, y0, x1, y1 = r["bbox"]
-            cy = (l.top + l.bottom) / 2
-            if y0 - 1 <= cy <= y1 + 1:
+            cy, cx = (l.top + l.bottom) / 2, (l.x0 + l.x1) / 2
+            if y0 - 1 <= cy <= y1 + 1 and x0 - 1 <= cx <= x1 + 1:
                 return True
         return False
     for l in lines:
@@ -832,10 +963,8 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
     build_vocab(pages)               # vocabulary for de-hyphenation
 
     # regions per page
-    all_regions = []
-    for pg in pages:
-        pg["regions"] = find_regions(pg, body_size, left, right)
-        all_regions += pg["regions"]
+    find_all_regions(pages, body_size, left, right)
+    all_regions = [r for pg in pages for r in pg["regions"]]
     # one figure/table per number: keep the first one that has a box
     best = {}
     for r in all_regions:
