@@ -773,8 +773,20 @@ def find_regions(pg, body_size, left, right, prefer=None, votes=None):
             x0, x1 = xspan(s)
             f = frame(s, above)
             if above:
-                return x0, min(bound_above(s), f["top"] - 1) if f else bound_above(s), x1, cap_top - 1
-            return x0, cap_bot + 1, x1, max(bound_below(s), f["bottom"] + 1) if f else bound_below(s)
+                y0, y1 = min(bound_above(s), f["top"] - 1) if f else bound_above(s), cap_top - 1
+            else:
+                y0, y1 = cap_bot + 1, max(bound_below(s), f["bottom"] + 1) if f else bound_below(s)
+            # an image that starts inside the box and runs well past its far edge belongs
+            # to the next figure (Logullo: a photo starting just under a table)
+            for o in page.images:
+                if o["x1"] < x0 or o["x0"] > x1 or o["top"] < 0 or o["bottom"] > pg["h"] \
+                        or o["x0"] < -2 or o["x1"] > pg["w"] + 2:
+                    continue                         # clipped images have unreliable boxes
+                if not above and y0 < o["top"] < y1 and o["bottom"] > y1 + 10:
+                    y1 = o["top"] - 1
+                if above and y0 < o["bottom"] < y1 and o["top"] < y0 - 10:
+                    y0 = o["bottom"] + 1
+            return x0, y0, x1, y1
 
         # figures normally sit above their caption and tables below, but styles differ
         # (CVPR puts table captions underneath): go the other way when running text
@@ -942,15 +954,17 @@ def ink_box(img, thresh=INK):
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
-def screen_image(page, bbox_pt):
+def screen_image(page, bbox_pt, clip=None):
     """Render a PDF box for one 480x800 screen: rotated when wider than tall, rendered
     at the resolution that fills the screen (with 1.5x oversampling), trimmed, e-ink
     contrast. Returns (image, rotated)."""
     w, h = bbox_pt[2] - bbox_pt[0], bbox_pt[3] - bbox_pt[1]
     rotated = w > h
     fill = min(SCREEN_W / h, SCREEN_H / w) if rotated else min(SCREEN_W / w, SCREEN_H / h)
-    img = render_crop(page, (bbox_pt[0] - 2, bbox_pt[1] - 2, bbox_pt[2] + 2, bbox_pt[3] + 2),
-                      min(max(1.5 * fill, 2.0), 12.0))
+    pad = (bbox_pt[0] - 2, bbox_pt[1] - 2, bbox_pt[2] + 2, bbox_pt[3] + 2)
+    if clip:                                   # never pad past the region's own box
+        pad = (max(pad[0], clip[0]), max(pad[1], clip[1]), min(pad[2], clip[2]), min(pad[3], clip[3]))
+    img = render_crop(page, pad, min(max(1.5 * fill, 2.0), 12.0))
     img = eink(trim_white(img))
     if rotated:
         img = img.rotate(90, expand=True)       # reader turns the device clockwise
@@ -1387,7 +1401,7 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
         bx0, by0 = max(0.0, r["bbox"][0]), max(0.0, r["bbox"][1])
         content = r["bbox"] if tb is None else (bx0 + tb[0] / lo_scale, by0 + tb[1] / lo_scale,
                                                 bx0 + tb[2] / lo_scale, by0 + tb[3] / lo_scale)
-        img, rotated = screen_image(page, content)
+        img, rotated = screen_image(page, content, clip=r["bbox"])
         parts.append(page_image_html(save(img, stem + ".jpg"), label, rotated))
         panels = None
         if figures == "panels" and r["kind"] == "figure" and tb is not None:
@@ -1396,7 +1410,7 @@ def convert(pdf_path, out_path, dither=False, debug_dir=None, figures="panels"):
             for i, (px0, py0, px1, py1) in enumerate(panels, 1):
                 pb = (content[0] + px0 / lo_scale, content[1] + py0 / lo_scale,
                       content[0] + px1 / lo_scale, content[1] + py1 / lo_scale)
-                pimg, prot = screen_image(page, pb)
+                pimg, prot = screen_image(page, pb, clip=r["bbox"])
                 parts.append(page_image_html(save(pimg, f"{stem}_panel{i}.jpg"),
                                              f"{label}, panel {i} of {len(panels)}", prot))
             if debug_dir:
