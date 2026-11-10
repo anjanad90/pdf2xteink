@@ -63,11 +63,25 @@ python pdf2xteink.py paper.pdf -o reader.epub   # explicit output name (one PDF)
 | `--figures simple` | Caption page plus one full-figure page per figure. Smallest files. |
 | `--figures panels` | Default. Also one page per panel for figures that split into 2–6 panels. |
 | `--dither` | Reduce images to 4 gray levels with dithering. |
+| `--label-glyphs` | Instead of converting: list the paper's math glyphs that have no known Unicode mapping (or only an inferred one), write a contact sheet `<paper>_glyphs.png` with shape guesses, and, in a terminal, ask you to confirm each one into `glyphs.json`. Needs `fonttools`. |
 | `--debug-dir DIR` | Also save every generated image as PNG, plus `figureN_panels.png` showing the detected panel boxes. |
 
 A PDF that fails to convert prints its error and the others still convert; the
 exit code is non-zero if any failed. EPUBs are written as `name.epub.part` and
 renamed when complete.
+
+## Math symbols the PDF doesn't name
+
+Some PDFs store math symbols without saying which character they are. `glyphs.json`
+maps them by font and glyph name; it ships with the Mathematical Pi glyphs (used by AIP
+and Elsevier journals) and TeX's math fonts. For a new paper, run
+
+```
+python pdf2xteink.py --label-glyphs paper.pdf
+```
+
+to see any symbols that are still unknown, or only guessed from a naming pattern, and
+confirm them once. Every later conversion uses the stored mappings.
 
 ## Windows: drag and drop
 

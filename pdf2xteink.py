@@ -1857,6 +1857,265 @@ def write_epub(path, title, chapters, fig_chapters, images):
             z.writestr(f"OEBPS/{name}", data, compress_type=zipfile.ZIP_STORED)
 
 
+# ---------------------------------------------------------------- --label-glyphs
+# Draws each unknown or inferred glyph of a paper from its embedded font, guesses the
+# symbol by shape against a standard math font, and lets the user confirm the mapping.
+# Needs fontTools; the shape guesses also need a math font on the system.
+REF_FONT_FILES = [  # (path, ttc index); first ones found are used for shape guesses
+    (r"C:\Windows\Fonts\cambria.ttc", 1), (r"C:\Windows\Fonts\timesi.ttf", 0),
+    (r"C:\Windows\Fonts\times.ttf", 0), (r"C:\Windows\Fonts\seguisym.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/STIXTwoMath.otf", 0), ("/Library/Fonts/STIXTwoMath.otf", 0),
+    ("/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf", 0),
+    ("/usr/share/fonts/opentype/stix/STIXTwoMath-Regular.otf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0)]
+GUESS_CHARS = ("αβγδεϵζηθϑικλμνξπϖρϱσςτυφϕχψωΓΔΘΛΞΠΣΥΦΨΩ"
+               "∑∏∐∫∬∮∂∇√∞±∓×÷·∘∗⋆†‡°′″∝∼≃≅≈≠≡≤≥⩽⩾≪≫≺≻⊂⊃⊆⊇∈∉∋∪∩∧∨¬∀∃∅⊕⊗⊙⊥∥‖|"
+               "→←↑↓↔⇒⇐⇔↦⟨⟩⌊⌋⌈⌉()[]{}/\\<>=+−≔⋯…ℓℏℜℑℵ℘ℝℕℤℚℂ∠△□◦•ˆˇ˜¯˘˙¨´`"
+               "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+COMBINING_NAMES = {"\u20d7": "vector arrow (accent)", "\u0302": "hat (accent)", "\u0303": "tilde (accent)",
+                   "\u0304": "bar (accent)", "\u0307": "dot (accent)", "\u0308": "double dot (accent)"}
+
+
+def _flat_contours(charstring):
+    from fontTools.pens.basePen import BasePen
+
+    class Pen(BasePen):
+        def __init__(self):
+            super().__init__(None)
+            self.contours, self.cur = [], []
+
+        def _moveTo(self, pt):
+            self.cur = [pt]
+
+        def _lineTo(self, pt):
+            self.cur.append(pt)
+
+        def _curveToOne(self, p1, p2, p3):
+            p0 = self.cur[-1]
+            for t in np.linspace(0, 1, 12)[1:]:
+                m = 1 - t
+                self.cur.append((m ** 3 * p0[0] + 3 * m * m * t * p1[0] + 3 * m * t * t * p2[0] + t ** 3 * p3[0],
+                                 m ** 3 * p0[1] + 3 * m * m * t * p1[1] + 3 * m * t * t * p2[1] + t ** 3 * p3[1]))
+
+        def _closePath(self):
+            if self.cur:
+                self.contours.append(self.cur)
+            self.cur = []
+
+        _endPath = _closePath
+    pen = Pen()
+    charstring.draw(pen)
+    return pen.contours
+
+
+def _raster(contours, px=96):
+    from PIL import ImageDraw
+    pts = [q for c in contours for q in c]
+    if not pts:
+        return None
+    xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+    scale = px / max(max(xs) - min(xs), max(ys) - min(ys), 1)
+    W, H = int((max(xs) - min(xs)) * scale) + 9, int((max(ys) - min(ys)) * scale) + 9
+    acc = np.zeros((H, W), bool)
+    for c in contours:                          # even-odd fill
+        m = Image.new("1", (W, H), 0)
+        ImageDraw.Draw(m).polygon([((x - min(xs)) * scale + 4, (max(ys) - y) * scale + 4) for x, y in c], fill=1)
+        acc ^= np.asarray(m)
+    return Image.fromarray(np.where(acc, 0, 255).astype("uint8"))
+
+
+def embedded_glyph_image(pdf, basefont, glyph_name):
+    """The glyph drawn from the font program embedded in the PDF, or None."""
+    from pdfminer.pdftypes import resolve1
+    for p in pdf.pages:
+        fonts = resolve1(p.page_obj.resources.get("Font", {})) if p.page_obj.resources else {}
+        for ref in (fonts or {}).values():
+            f = resolve1(ref)
+            if str(resolve1(f.get("BaseFont", ""))).strip("/'") != basefont:
+                continue
+            fd = resolve1(f.get("FontDescriptor") or {}) or {}
+            try:
+                if "FontFile3" in fd:
+                    from fontTools.cffLib import CFFFontSet
+                    cff = CFFFontSet()
+                    cff.decompile(io.BytesIO(resolve1(fd["FontFile3"]).get_data()), None)
+                    cs = cff[cff.fontNames[0]].CharStrings
+                elif "FontFile" in fd:
+                    import tempfile
+                    from fontTools.t1Lib import T1Font
+                    stream = resolve1(fd["FontFile"])
+                    data = stream.get_data()
+                    l1 = int(resolve1(stream.get("Length1", len(data))))
+                    l2 = int(resolve1(stream.get("Length2", len(data) - l1)))
+                    data = data[:l1 + l2] + b"\n" + b"0" * 512 + b"\ncleartomark\n"   # trailer PDFs drop
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".pfa") as tmp:
+                        tmp.write(data)
+                    t1 = T1Font(tmp.name)
+                    t1.parse()
+                    os.remove(tmp.name)
+                    cs = t1["CharStrings"]
+                else:
+                    return None
+                return _raster(_flat_contours(cs[glyph_name])) if glyph_name in cs else None
+            except Exception:
+                return None
+    return None
+
+
+def _shape_vec(img, n=32):
+    a = np.asarray(img.convert("L")) < 128
+    if not a.any():
+        return None, 1.0
+    ys, xs = np.where(a)
+    a = a[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    h, w = a.shape
+    k = (n - 4) / max(h, w)
+    im = Image.fromarray((a * 255).astype("uint8")).resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+    canvas = Image.new("L", (n, n), 0)
+    canvas.paste(im, ((n - im.width) // 2, (n - im.height) // 2))
+    v = np.asarray(canvas.filter(ImageFilter.GaussianBlur(1.2)), dtype=float)
+    v -= v.mean()
+    norm = np.linalg.norm(v)
+    return (v / norm if norm else v), w / h
+
+
+def shape_references():
+    from PIL import ImageDraw, ImageFont
+    refs = []
+    for path, idx in REF_FONT_FILES:
+        if not os.path.exists(path):
+            continue
+        font = ImageFont.truetype(path, 96, index=idx)
+        for ch in GUESS_CHARS:
+            if font.getmask(ch).getbbox() is None:
+                continue
+            img = Image.new("L", (200, 200), 255)
+            ImageDraw.Draw(img).text((50, 30), ch, font=font, fill=0)
+            v, asp = _shape_vec(img)
+            if v is not None:
+                refs.append((ch, v, asp))
+    return refs
+
+
+def shape_guesses(img, refs, k=3):
+    v, asp = _shape_vec(img)
+    if v is None:
+        return []
+    best = {}
+    for ch, rv, rasp in refs:
+        score = float((v * rv).sum()) - 0.35 * abs(np.log(asp / rasp))
+        best[ch] = max(best.get(ch, -9), score)
+    return sorted(best.items(), key=lambda kv: -kv[1])[:k]
+
+
+def label_glyphs(pdf_path, out_dir=None, ask=None):
+    """Show the paper's unknown and inferred glyphs (contact sheet + list) and, with
+    `ask` (a function like input), confirm them into glyphs.json."""
+    from PIL import ImageDraw, ImageFont
+    pdf = pdfplumber.open(pdf_path)
+    load_font_glyph_names(pdf)
+    found = {}
+    for p in pdf.pages:
+        cs = page_chars(p)
+        for i, c in enumerate(cs):
+            if not c["text"].startswith("(cid:"):
+                continue
+            code = int(c["text"][5:-1])
+            ch, status, key = glyph_entry(c["fontname"], code)
+            if status not in ("unknown", "inferred"):
+                continue
+            g = found.setdefault((c["fontname"], key), {"code": code, "char": ch, "status": status, "uses": 0})
+            g["uses"] += 1
+            if "context" not in g:
+                def t(d):
+                    return "\u25af" if d["text"].startswith("(cid:") else char_text(d)
+                g["context"] = "".join(t(d) for d in cs[max(0, i - 8):i]) + "\u27e6?\u27e7" + \
+                    "".join(t(d) for d in cs[i + 1:i + 9])
+    if not found:
+        print(f"{pdf_path}: every glyph is known; nothing to label")
+        return 0
+    refs = shape_references()
+    items = sorted(found.items(), key=lambda kv: (short_font(kv[0][0]), kv[0][1]))
+    tiles = []
+    label_font = None
+    for path, idx in REF_FONT_FILES[3:4] + REF_FONT_FILES[-1:]:
+        if os.path.exists(path):
+            label_font = ImageFont.truetype(path, 13, index=idx)
+            break
+    for n, ((basefont, key), g) in enumerate(items, 1):
+        img = embedded_glyph_image(pdf, basefont, key) if not key.startswith("#") else None
+        g["guesses"] = shape_guesses(img, refs) if img is not None and refs else []
+        g["proposal"] = g["char"] if g["status"] == "inferred" else (g["guesses"][0][0] if g["guesses"] else "")
+        t = Image.new("RGB", (330, 150), "white")
+        d = ImageDraw.Draw(t)
+        d.text((6, 4), f"{n}. {short_font(basefont)[:24]} /{key}  x{g['uses']}", fill=(0, 0, 0), font=label_font)
+        d.rectangle([6, 24, 100, 118], outline=(180, 180, 180))
+        if img is not None:
+            im = img.copy()
+            im.thumbnail((86, 86))
+            t.paste(im.convert("RGB"), (8 + (90 - im.width) // 2, 26 + (90 - im.height) // 2))
+        lines = ([(f"inferred: {g['char']}", (0, 0, 160))] if g["status"] == "inferred" else []) + \
+            [(f"{ch}  {sc:.2f}", (200, 0, 0) if not k else (0, 0, 0)) for k, (ch, sc) in enumerate(g["guesses"])]
+        for k, (txt, col) in enumerate(lines[:3]):
+            d.text((112, 30 + 30 * k), txt, fill=col, font=label_font)
+        d.text((6, 126), g["context"][:42], fill=(90, 90, 90), font=label_font)
+        tiles.append(t)
+    cols = 4
+    sheet = Image.new("RGB", (cols * 334 + 4, ((len(tiles) + cols - 1) // cols) * 154 + 4), (205, 205, 205))
+    for i, t in enumerate(tiles):
+        sheet.paste(t, (4 + (i % cols) * 334, 4 + (i // cols) * 154))
+    stem = os.path.splitext(os.path.basename(pdf_path))[0]
+    sheet_path = os.path.join(out_dir or os.path.dirname(os.path.abspath(pdf_path)), stem + "_glyphs.png")
+    sheet.save(sheet_path)
+    print(f"{len(items)} glyphs to check; contact sheet: {sheet_path}")
+    for n, ((basefont, key), g) in enumerate(items, 1):
+        prop = g["proposal"]
+        what = COMBINING_NAMES.get(prop, prop)
+        others = " ".join(ch for ch, _ in g["guesses"][1:])
+        print(f"  {n:>2}. {short_font(basefont)} /{key} ({g['uses']} uses) {g['status']}: "
+              f"{what or '?'}{'   other guesses: ' + others if others else ''}   context: {g['context']}")
+    if ask is None:
+        print("Run in a terminal to confirm these into glyphs.json.")
+        return 0
+    print("For each glyph: Enter = accept the proposal, or type the right character(s) "
+          "(or U+20D7 style code), s = skip, q = stop.")
+    db = glyph_db()
+    changed = 0
+    for n, ((basefont, key), g) in enumerate(items, 1):
+        try:
+            ans = ask(f"{n}. {short_font(basefont)} /{key} "
+                      f"[{COMBINING_NAMES.get(g['proposal'], g['proposal']) or 'no guess'}]: ").strip()
+        except EOFError:
+            break
+        if ans.lower() == "q":
+            break
+        if ans.lower() == "s" or (not ans and not g["proposal"]):
+            continue
+        ch = g["proposal"] if not ans else (chr(int(ans[2:], 16)) if re.fullmatch(r"[Uu]\+[0-9A-Fa-f]{4,5}", ans) else ans)
+        set_glyph(db, short_font(basefont), key, g["code"], ch)
+        changed += 1
+    if changed:
+        with open(GLYPHS_PATH, "w", encoding="utf-8") as f:
+            json.dump(db, f, ensure_ascii=False, indent=1)
+        print(f"saved {changed} confirmed glyphs to {GLYPHS_PATH}")
+    return 0
+
+
+def set_glyph(db, font, key, code, ch):
+    """Record a confirmed mapping: by glyph name in the font's family table (created if
+    needed), or by code for fonts without glyph names."""
+    entry = {"char": ch, "status": "confirmed"}
+    if key.startswith("#"):
+        db["codes"].setdefault(font, {})[str(code)] = entry
+        return
+    for fam in db["fonts"]:
+        if any(m in font for m in fam["match"]):
+            fam["glyphs"][key] = entry
+            return
+    db["fonts"].append({"match": [re.sub(r"\d+$", "", font)], "glyphs": {key: entry}})
+
+
 def main():
     ap = argparse.ArgumentParser(description="Convert research PDFs into e-ink friendly EPUBs.")
     ap.add_argument("pdf", nargs="+")
@@ -1867,7 +2126,15 @@ def main():
                          "per panel when a figure splits cleanly into 2-6 panels")
     ap.add_argument("--dither", action="store_true", help="4-level gray dithering for images")
     ap.add_argument("--debug-dir", help="also save every image as PNG here for checking")
+    ap.add_argument("--label-glyphs", action="store_true",
+                    help="instead of converting: show the paper's unknown/inferred math glyphs with "
+                         "guesses and confirm them into glyphs.json (needs fonttools)")
     a = ap.parse_args()
+    if a.label_glyphs:
+        ask = input if sys.stdin.isatty() else None
+        for pdf_path in a.pdf:
+            label_glyphs(pdf_path, a.out_dir, ask)
+        return 0
     if a.out and len(a.pdf) > 1:
         ap.error("-o/--out takes one PDF; use --out-dir for several")
     if a.out_dir:
