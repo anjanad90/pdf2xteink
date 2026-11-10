@@ -37,6 +37,7 @@ import re
 import statistics
 import sys
 import traceback
+import unicodedata
 import uuid
 import zipfile
 from collections import Counter
@@ -252,6 +253,38 @@ def edge_number(lines, right, min_gap=2.0):
     return m.group(1), x_open
 
 
+# accents that sit above a letter -> the combining character they become
+ACCENT_COMBINING = {"ˆ": "̂", "^": "̂", "̂": "̂", "˜": "̃", "~": "̃",
+                    "̃": "̃", "¯": "̄", "̄": "̄", "˙": "̇", "̇": "̇",
+                    "¨": "̈", "̈": "̈", "ˇ": "̌", "˘": "̆", "´": "́",
+                    "`": "̀", "⃗": "⃗", "→": "⃗"}
+COMBINING_FALLBACK = {"̂": "ˆ", "̃": "˜", "̄": "¯", "̇": "˙", "̈": "¨",
+                      "⃗": "→"}
+
+
+def attach_accents(chars):
+    """Accents placed over a letter (they overlap it horizontally, which ordinary text
+    never does) attach to that letter. Returns {"on": {id(letter): [combining]},
+    "drop": {id(accent)}}."""
+    on, drop = {}, set()
+    for a in chars:
+        comb = ACCENT_COMBINING.get(char_text(a))
+        if not comb:
+            continue
+        aw = max(a["x1"] - a["x0"], 0.1)
+        best, best_ov = None, 0.0
+        for b in chars:
+            if b is a or not char_text(b).strip() or char_text(b) in ACCENT_COMBINING:
+                continue
+            ov = min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])
+            if ov > best_ov:
+                best, best_ov = b, ov
+        if best is not None and best_ov >= 0.4 * min(aw, best["x1"] - best["x0"])                 and (comb != "⃗" or char_text(a) != "→" or a["size"] <= best["size"]):
+            on.setdefault(id(best), []).append(comb)
+            drop.add(id(a))
+    return {"on": on, "drop": drop}
+
+
 def font_family(name):
     """"Times-Roman" -> "Times", "NimbusRomNo9L-ReguItal" -> "NimbusRomNo9L"."""
     return re.split(r"[-,]", short_font(name))[0]
@@ -296,11 +329,18 @@ class Line:
         base_top = statistics.median(c["top"] for c in main)
         base_bot = statistics.median(c["bottom"] for c in main)
         mid = (base_top + base_bot) / 2
+        marks = attach_accents(chars)
         prev = None
         for c in chars:
+            if id(c) in marks["drop"]:
+                continue                     # an accent now combined with its letter
             t = LIGATURES.get(c["text"], c["text"])
             if t.startswith("(cid:"):
                 t = cid_text(t, c["fontname"])
+            if id(c) in marks["on"]:
+                t = unicodedata.normalize("NFC", t + "".join(marks["on"][id(c)]))
+            elif t in COMBINING_FALLBACK:
+                t = COMBINING_FALLBACK[t]    # a combining accent with no letter under it
             if prev is not None:
                 gap = c["x0"] - prev["x1"]
                 if gap > 0.1 * max(prev["size"], c["size"]) + 0.2:
@@ -503,6 +543,28 @@ def build_lines(page, page_no, body_size, gutter=None):
         else:
             srows.append({"cy": cy, "chars": [c]})
     lines += [Line(part, page_no) for r in srows for part in split_at_gutter(r["chars"], gutter, body_size)]
+    # an accent on a short row of its own, just above the letter it overlaps, belongs to
+    # that letter's line (attach_accents then combines them)
+    for ln in [l for l in lines if len(l.chars) + len(l.small) <= 8]:
+        for a in [c for c in ln.chars + ln.small if char_text(c) in ACCENT_COMBINING]:
+            acy = (a["top"] + a["bottom"]) / 2
+            best, bestd = None, 1e9
+            for m in lines:
+                if m is ln or not m.chars:
+                    continue
+                mcy = (m.top + m.bottom) / 2
+                if not 0 < mcy - acy <= 1.2 * m.size():
+                    continue
+                over = [b for b in m.chars + m.small if char_text(b).strip()
+                        and min(a["x1"], b["x1"]) - max(a["x0"], b["x0"]) >= 0.4 * min(a["x1"] - a["x0"], b["x1"] - b["x0"])]
+                if over and mcy - acy < bestd:
+                    best, bestd = m, mcy - acy
+            if best is not None:
+                (ln.chars if a in ln.chars else ln.small).remove(a)
+                best.small.append(a)
+        if not ln.chars and ln.small:
+            ln.chars, ln.small = ln.small, []
+    lines = [l for l in lines if l.chars]
     for ln in lines:
         ln.top = min(c["top"] for c in ln.chars + ln.small)
         ln.bottom = max(c["bottom"] for c in ln.chars + ln.small)
