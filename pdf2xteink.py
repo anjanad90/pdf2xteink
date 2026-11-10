@@ -60,6 +60,7 @@ ROMAN_HEAD_RE = re.compile(r"^[IVX]+\.\s+[A-Z][A-Z0-9 ,:;&()\-–—]+$")   # IE
 LETTER_HEAD_RE = re.compile(r"^[A-H]\.\s+[A-Z]")                                 # IEEE "B. Graph Construction"
 REFS_HEAD_RE = re.compile(r"^(References|Bibliography|Literature Cited)$", re.I)
 REF_START_RE = re.compile(r"^\[\d+\]\s")     # "[15] Z. Cao", not a wrapped "[15], [16]. Lotter"
+NUM_REF_RE = re.compile(r"^\d{1,3}\.\s+\S")    # "12. Salomon A: ..." (only inside References)
 CID_MAP = {"(cid:80)": "∑", "(cid:88)": "∑", "(cid:81)": "∏", "(cid:89)": "∏", "(cid:82)": "∫",
            "(cid:90)": "∫", "(cid:16)": "(", "(cid:17)": ")", "(cid:0)": "(", "(cid:1)": ")",
            "(cid:2)": "[", "(cid:3)": "]", "(cid:32)": "(", "(cid:33)": ")"}
@@ -186,12 +187,33 @@ class Line:
         gaps = [b["x0"] - a["x1"] for a, b in zip(cs, cs[1:])]
         return max(gaps) if gaps else 0.0
 
-    def math_fraction(self):
+    def math_fraction(self, body_family=None):
+        """Share of characters in math fonts. The paper's own body font never counts
+        (LaTeX papers set body text in CMR, which is also a math font)."""
         cs = self.all_chars()
         nonspace = [c for c in cs if c["text"].strip()]
         if not nonspace:
             return 0.0
-        return sum(is_math_font(c["fontname"]) for c in nonspace) / len(nonspace)
+        return sum(is_math_font(c["fontname"]) and font_family(c["fontname"]) != body_family
+                   for c in nonspace) / len(nonspace)
+
+    def plain_word_run(self, body_family=None):
+        """Longest run of consecutive ordinary words (letters only, not in a math font):
+        display equations have short runs ("for all i"), prose has long ones."""
+        best = run = 0
+        word, plain = "", True
+        cs = self.all_chars() + [None]
+        for a, b in zip(cs, cs[1:]):
+            word += a["text"]
+            plain = plain and not (is_math_font(a["fontname"]) and font_family(a["fontname"]) != body_family)
+            if b is None or b["x0"] - a["x1"] > 0.1 * max(a["size"], b["size"]) + 0.2:
+                if plain and re.fullmatch(r"[A-Za-z][a-z]+[-,.;:]?", word):
+                    run += 1
+                    best = max(best, run)
+                else:
+                    run = 0
+                word, plain = "", True
+        return best
 
     def bold_fraction(self):
         cs = [c for c in self.chars if c["text"].strip()]
@@ -409,10 +431,10 @@ def analyse(pdf):
             col_w = ln.cr - ln.cl
             t = ln.text
             indented = ln.x0 > ln.cl + 0.08 * col_w
-            mf = ln.math_fraction()
+            mf = ln.math_fraction(body_family)
             nchar = len(t.replace(" ", ""))
-            if (mf >= 0.45 and (indented or EQNUM_RE.search(t))) or (mf >= 0.85 and nchar >= 12) or \
-                    (EQNUM_RE.search(t) and indented and ln.math_fraction() > 0.15):
+            if ((mf >= 0.45 and (indented or EQNUM_RE.search(t))) or (mf >= 0.85 and nchar >= 12) or
+                    (EQNUM_RE.search(t) and indented and mf > 0.15)) and ln.plain_word_run(body_family) < 3:
                 ln.kind = "math"
             elif CAPTION_RE.match(t) and 0.7 * body_size <= s < body_size + 1.0:
                 ln.kind = "caption"          # captions are often set smaller than body text
@@ -490,6 +512,15 @@ def analyse(pdf):
                     o.kind = "headcont"
                     ln.cont.append(o)
                     last = o
+        # front matter (title, authors, affiliation markers) holds no equations
+        if pg is pages[0]:
+            tsize = max((l.size() for l in lines if l.kind != "header"), default=body_size)
+            starts = [l.top for l in lines if l.text.startswith("Abstract")
+                      or (l.kind == "heading" and l.size() < tsize - 0.5)]
+            fm_end = min(starts, default=0)
+            for l in lines:
+                if l.kind == "math" and l.bottom < fm_end:
+                    l.kind = "other"
         # a caption starts its own block: a same-size text line just above it in the
         # same column means it is a wrapped body line ("... as shown in" / "Figure 8.")
         for ln in lines:
@@ -718,12 +749,19 @@ def find_regions(pg, body_size, left, right, prefer=None, votes=None):
     # display equations: group consecutive math lines
     math_lines = sorted([l for l in lines if l.kind == "math"], key=lambda l: l.top)
     groups = []
-    for ln in math_lines:
-        if groups and ln.top - groups[-1][-1].bottom < 0.9 * body_size:
-            groups[-1].append(ln)
+    for ln in math_lines:                    # consecutive lines, within one column
+        k = side(ln.x0, ln.x1, gutter)
+        near = [g for g in groups if g[0] == k and ln.top - g[1][-1].bottom < 0.9 * body_size]
+        if near:
+            near[-1][1].append(ln)
         else:
-            groups.append([ln])
-    for g in groups:
+            groups.append((k, [ln]))
+    for _, g in groups:
+        text = "".join(l.text for l in g).replace(" ", "")
+        if len(text) < 4 or not re.search(r"[A-Za-z=+<>−∑∫∂∈≤≥]", text):
+            for l in g:                      # a stray symbol or affiliation markers, not an equation
+                l.kind = "other"
+            continue
         y0 = min(l.top for l in g)
         y1 = max(l.bottom for l in g)
         # absorb small orphan lines inside/adjacent to the equation band
@@ -940,6 +978,55 @@ def join_lines_html(lines, body_size):
     return re.sub(r"\s+", " ", "".join(parts)).strip()
 
 
+def mark_front_notes(pg, body_size):
+    """Page-1 footnotes (received dates, affiliations, correspondence, licence) become
+    kind "note": per column, the run of smaller lines at the bottom, set apart from
+    the text above by a size change or a gap. Full-width small lines count only in
+    the bottom 15% of the page."""
+    gutter, h = pg["gutter"], pg["h"]
+    for k in ((-1, 1, 0) if gutter else (0,)):
+        col = sorted((l for l in pg["lines"] if side(l.x0, l.x1, gutter) == k and l.kind != "header"),
+                     key=lambda l: l.top)
+        run = []
+        for l in reversed(col):
+            small = l.kind in ("body", "body?", "other") and l.size() < 0.95 * body_size
+            if gutter and k == 0 and l.top < 0.85 * h:
+                small = False
+            if small and (not run or (abs(l.size() - run[-1].size()) < 0.3
+                                      and run[-1].top - l.bottom < 2.5 * l.size())):
+                run.append(l)
+            else:
+                above = l
+                break
+        else:
+            above = None
+        if not run or run[-1].top < 0.4 * h:
+            continue
+        top = run[-1]
+        if above is None or abs(above.size() - top.size()) >= 0.4 or top.top - above.bottom >= 0.8 * top.size():
+            for l in run:
+                l.kind = "note"
+
+
+def group_notes(lines, body_size):
+    """Join note lines into paragraphs: a new note starts on an indented line, after a
+    short line, after a gap, in another column, or at a footnote marker."""
+    out, cur, prev = [], [], None
+    for l in lines:
+        left_edge = min(o.x0 for o in lines if side(o.x0, o.x1, None) == 0 and o.cl == l.cl)
+        new = prev is None or prev.cl != l.cl or l.x0 > left_edge + 3 \
+            or prev.x1 < prev.cr - 0.15 * (prev.cr - prev.cl) or l.top - prev.bottom > 0.6 * l.size() \
+            or l.text[:1] in "*∗†‡§¶"
+        if new and cur:
+            out.append(join_lines_html(cur, body_size))
+            cur = []
+        cur.append(l)
+        prev = l
+    if cur:
+        out.append(join_lines_html(cur, body_size))
+    return out
+
+
 def link_refs(html_text, known):
     def link(kind):
         def sub(m):
@@ -1080,15 +1167,25 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
     para = []
     pending = []           # figure markers waiting for the paragraph to end
     last_line = None
+    front_notes = []       # page-1 footnotes (received dates, affiliations, licence)
+    mark_front_notes(pages[0], body_size)
+
+    def ref_start(text):
+        """A reference entry starts here: "[12] ..." anywhere, or "12. ..." inside the
+        References chapter (journals that number their reference list)."""
+        if REF_START_RE.match(text):
+            return True
+        return bool(NUM_REF_RE.match(text)) and bool(re.match(r"(?i)(references|bibliography)", ch["title"]))
 
     def flush():
         nonlocal para, ch
         if para:
-            is_ref = bool(REF_START_RE.match(para[0].text))
+            is_ref = ref_start(para[0].text)
             if is_ref:
                 ch["refs"] += 1
             elif ch["refs"] >= 3 and re.match(r"(?i)(references|bibliography)", ch["title"]) \
-                    and re.match(r"^[A-Z]", para[0].text) and sum(len(x.text.split()) for x in para) >= 8:
+                    and re.match(r"^[A-Z]", para[0].text) and abs(para[0].size() - body_size) < 0.6 \
+                    and sum(len(x.text.split()) for x in para) >= 8:      # body-size prose, not a small licence notice
                 ch = new_chapter("Appendix")
                 ch["blocks"].append("<h1>Appendix</h1>")
             h = link_refs(join_lines_html(para, body_size), known)
@@ -1163,7 +1260,9 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
                     ch = new_chapter("Appendix")
                     ch["blocks"].append("<h1>Appendix</h1>")
                 htext = html.unescape(re.sub(r"<[^>]+>", "", join_lines_html([l] + l.cont, body_size)))
-                if l.level == 1:
+                if l.level == 1 and re.fullmatch(r"(?i)abstract", htext.strip()) and len(chapters) == 1:
+                    ch["blocks"].append(f"<h2>{esc(htext)}</h2>")      # stays in "Title and abstract"
+                elif l.level == 1:
                     ch = new_chapter(htext)
                     ch["blocks"].append(f"<h1>{esc(htext)}</h1>")
                 else:
@@ -1173,11 +1272,14 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
                     ch["subs"].append((hid, htext, l.level))
                 last_line = None
                 continue
+            if l.kind == "note":
+                front_notes.append(l)
+                continue
             if l.kind == "other":
                 # footnotes: small text below the last body line of the page
                 if l.size() < 0.95 * body_size and l.top > last_flow_bottom and len(l.text) > 3:
                     ch["notes"].append(join_lines_html([l], body_size))
-                elif REF_START_RE.match(l.text) and re.match(r"(?i)(references|bibliography)", ch["title"]):
+                elif ref_start(l.text) and re.match(r"(?i)(references|bibliography)", ch["title"]):
                     flush()                 # a reference entry starts here
                     para.append(l)
                     last_line = l
@@ -1200,13 +1302,14 @@ def convert(pdf_path, out_path, zoom=1.0, dither=False, debug_dir=None, text_px=
                     new_para = True
                 elif prev_short and re.search(r"[.:?!]\W*$", last_line.text):
                     new_para = True
-                elif REF_START_RE.match(l.text):
+                elif ref_start(l.text):
                     new_para = True
             if new_para:
                 flush()
             para.append(l)
             last_line = l
     flush()
+    chapters[0]["notes"][:0] = group_notes(front_notes, body_size)
 
     for c in chapters:
         if c["notes"]:

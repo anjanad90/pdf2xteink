@@ -11,6 +11,7 @@ Columns
                      converter: the highest number seen after "Figure"/"Fig."/
                      "Table" (Arabic or Roman) anywhere in the PDF's words
   merged             body-size lines that still span both columns (should be 0)
+  X                  the conversion crashed; the error is listed under the table
 """
 
 import argparse
@@ -19,6 +20,7 @@ import io
 import os
 import re
 import sys
+import traceback
 from contextlib import redirect_stdout
 
 import pdfplumber
@@ -90,7 +92,7 @@ def main():
     if not paths:
         print(f"no PDFs in {a.folder}")
         return 1
-    rows = []
+    rows, crashes = [], []
     for path in paths:
         name = short_name(path)
         with pdfplumber.open(path) as pdf:
@@ -101,8 +103,13 @@ def main():
             heads = sum(1 for pg in pages for l in pg["lines"] if l.kind == "heading"
                         and not (l.page == 0 and l.size() >= tsize - 0.5))
             merged = merged_lines(pages, body)
-        with redirect_stdout(io.StringIO()):
-            st = P.convert(path, os.path.join(a.out, name + ".epub"))
+        try:
+            with redirect_stdout(io.StringIO()):
+                st = P.convert(path, os.path.join(a.out, name + ".epub"))
+        except Exception as e:       # report and keep going with the other papers
+            tb = traceback.extract_tb(e.__traceback__)[-1]
+            crashes.append(f"{name}: {type(e).__name__}: {e} (pdf2xteink.py line {tb.lineno}: {tb.line})")
+            st = {"chapters": "X", "figures": "X", "tables": "X", "equations": "X"}
         rows.append((name, st["chapters"], heads, st["figures"], max(exp["figure"], default=0),
                      st["tables"], max(exp["table"], default=0), st["equations"], merged, exp))
 
@@ -111,6 +118,8 @@ def main():
     print("-" * len(hdr))
     for name, ch, hd, f, ef, t, et, eq, mg, _ in rows:
         print(f"{name:<14}{ch:>5}{hd:>6}{f:>5}{ef:>5}{t:>5}{et:>5}{eq:>5}{mg:>8}")
+    for c in crashes:
+        print("CRASH", c)
     if a.expected:
         print()
         for r in rows:
