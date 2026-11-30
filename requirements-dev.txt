@@ -1,0 +1,7 @@
+# Packages needed to run the tests, in addition to the normal ones. Install with:
+#   pip install -r requirements-dev.txt
+# The first line pulls in everything from requirements.txt as well.
+-r requirements.txt
+
+pytest==9.2.0         # test runner: run "python -m pytest" in this folder
+reportlab==5.1.2      # builds the small test PDF inside the test

@@ -1,0 +1,12 @@
+# Packages needed to run pdf2xteink.py. Install with:
+#   pip install -r requirements.txt
+# Versions are pinned to the ones the tool was tested with.
+
+# Required
+pdfplumber==0.11.10   # reads text, fonts and positions from the PDF (installs pdfminer.six and pypdfium2)
+pillow==13.0.0        # image cropping, rotation and contrast for the e-ink screen
+numpy==2.5.4          # fast pixel work on the cropped images
+
+# Optional: delete a line if you do not want the package.
+fonttools==4.68.0     # identifies math symbols that have no Unicode mapping; needed for --label-glyphs
+wordfreq==3.1.1       # better joining of words split by a hyphen at a line break
