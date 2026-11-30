@@ -5,3 +5,11 @@ debug*/
 *.pdf
 *.epub
 __pycache__/
+
+# Local, private notes and settings (never committed)
+CLAUDE.md
+.claude/
+
+# Hand-checked figure/table counts for your own test papers (see check.py)
+confirmed.json
+.pytest_cache/

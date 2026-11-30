@@ -3,29 +3,35 @@ pdf2xteink: convert a research-paper PDF into an EPUB that reads well on a
 small e-ink reader (Xteink X4 Pro, 480 x 800 portrait).
 
 What it does
-  - Rebuilds the text as reflowable paragraphs, split into chapters at the
-    paper's top-level sections (subsections become headings in the chapter).
-  - Crops every figure and table from the PDF as an e-ink friendly grayscale
-    image and gives each one its own chapter (so the table of contents can jump
-    to it): a caption page, then the whole figure on one screen (rotated when it
-    is wider than tall), then, with --figures panels (default), one screen per
-    panel when the figure splits cleanly into 2-6 panels. Tables that are really
-    prose or code listings are kept as text.
-  - Crops display equations (the numbered ones) as images, so the math is not
-    garbled by text extraction.
-  - Leaves a short "see Figure N" marker in the text where each figure was.
+  - Rebuilds the text as reflowable paragraphs in reading order, for one- and
+    two-column papers (the column gutter is detected once per paper).
+  - Splits the text into chapters at the paper's top-level section headings;
+    subsections become headings inside the chapter.
+  - Finds figures and tables from their captions ("Figure N", "Fig. N",
+    "Table N") and gives each one its own chapter: a caption page, then the
+    whole figure on one screen (rotated 90 degrees when it is wider than tall),
+    then, with --figures panels (default), one screen per panel when the figure
+    splits cleanly into 2-6 panels. Tables that are really prose or code
+    listings are kept as text.
+  - Crops display equations as images, so the math is not garbled by text
+    extraction.
+  - Maps math symbols that the PDF stores without a Unicode character using
+    glyphs.json (next to this script); --label-glyphs helps add new ones.
+  - Leaves a short "Figure N" link in the text where each figure was.
 
 Usage
-  pip install pdfplumber pillow numpy wordfreq   # wordfreq optional (de-hyphenation)
-  python pdf2xteink.py paper.pdf                 # writes paper.epub next to it
+  pip install -r requirements.txt               # wordfreq and fonttools are optional
+  python pdf2xteink.py paper.pdf                # writes paper.epub next to the PDF
+  python pdf2xteink.py *.pdf --out-dir epubs/   # all EPUBs into one folder
   python pdf2xteink.py paper.pdf -o out.epub --figures simple --debug-dir debug/
+  python pdf2xteink.py --label-glyphs paper.pdf # confirm unknown math symbols
 
-Limits (v0)
-  - Tuned for single-column papers (arXiv/LaTeX style). Two-column papers get a
-    simple left-then-right column order per page.
+Limits
+  - Needs a text layer: scanned PDFs are not supported (no OCR).
+  - One or two columns only.
   - Inline math in sentences is extracted as text, so it can look rough.
-  - Figure/table detection relies on captions starting with "Figure N" /
-    "Table N". Uncaptioned graphics stay out of the text but are not exported.
+  - Figures and tables without a "Figure N" / "Table N" caption are not exported.
+  - Layout analysis is heuristic and can get unusual journal styles wrong.
 """
 
 import argparse

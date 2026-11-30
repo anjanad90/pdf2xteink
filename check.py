@@ -1,16 +1,32 @@
 """Regression check: convert every PDF in a folder and print a results table.
 
-  python check.py                     # test_papers/; EPUBs go to out/check/
-  python check.py holdout_papers      # another folder; EPUBs go to out/check_holdout_papers/
+This is a developer tool. The repository ships no PDFs: bring your own papers.
+
+  python check.py                     # test_papers/ next to this script; EPUBs go to out/check/
+  python check.py my_papers           # another folder; EPUBs go to out/check_my_papers/
   python check.py --expected          # also list the caption numbers behind "expected"
+
+The out/ folder is created next to this script. Both test_papers/ and out/ are
+listed in .gitignore, so nothing you put there is committed.
+
+Hand-checked counts (optional)
+  If you have counted the figures and tables of some papers by hand, put the
+  counts in confirmed.json next to this script (also in .gitignore):
+
+    {"smith_2021": [5, 2], "lee_2019": [8, 0]}
+
+  The key is the paper's short name: the first word of the PDF file name in
+  lower case, plus "_" and the first four-digit year in the file name
+  ("Smith et al 2021 Title.pdf" -> "smith_2021"). The value is [figures, tables].
+  Papers without an entry fall back to the caption-text estimate.
 
 Columns
   chap / head        chapters in the EPUB / heading lines found (title excluded)
   fig / tab / eq     figures, tables, display equations exported
-  exp f/t            expected figures/tables: confirmed by hand (CONFIRMED) for the
-                     test papers, otherwise estimated independently of the converter
-                     as the highest number seen after "Figure"/"Fig."/"Table"
-                     (Arabic or Roman) anywhere in the PDF's words
+  exp f/t            expected figures/tables: from confirmed.json when the paper
+                     is listed there, otherwise estimated independently of the
+                     converter as the highest number seen after "Figure"/"Fig."/
+                     "Table" (Arabic or Roman) anywhere in the PDF's words
   merged             body-size lines that still span both columns (should be 0; two-column papers only)
   X                  the conversion crashed; the error is listed under the table
 """
@@ -18,6 +34,7 @@ Columns
 import argparse
 import glob
 import io
+import json
 import os
 import re
 import sys
@@ -30,12 +47,21 @@ import pdf2xteink as P
 
 ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50}
 
-# Figure/table counts confirmed by hand for test_papers/ (paper -> (figures, tables)).
-# For other papers the "exp" columns fall back to the caption-text estimate.
-CONFIRMED = {
-    "dai_2017": (8, 7), "du_2023": (3, 4), "graham_2017": (3, 6), "logullo_2022": (4, 2),
-    "zhu_2018": (5, 7), "jeon_2026": (5, 13), "sechopoulos_2013": (7, 0), "sidky_2009": (17, 0),
-}
+# Folder that contains this script. Default paths are built from it, so the
+# script behaves the same no matter which folder you run it from.
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIRMED_PATH = os.path.join(SCRIPT_DIR, "confirmed.json")
+
+
+def load_confirmed(path):
+    """Read hand-checked counts: {short paper name: (figures, tables)}.
+    Returns an empty dict when the file does not exist."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    # JSON has lists, not tuples; convert so the values compare equal to the estimate.
+    return {name: tuple(counts) for name, counts in data.items()}
 
 
 def roman(s):
@@ -90,13 +116,23 @@ def merged_lines(pages, body_size):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("folder", nargs="?", default="test_papers", help="folder of PDFs (default test_papers)")
+    default_folder = os.path.join(SCRIPT_DIR, "test_papers")
+    ap.add_argument("folder", nargs="?", default=default_folder,
+                    help="folder of PDFs (default: test_papers/ next to this script)")
     ap.add_argument("--expected", action="store_true", help="list caption numbers found")
-    ap.add_argument("--out", help="where the EPUBs go (default out/check, or out/check_<folder>)")
+    ap.add_argument("--out", help="where the EPUBs go (default: out/check/ or out/check_<folder>/ "
+                                  "next to this script)")
     a = ap.parse_args()
+
+    # Pick the output folder when --out is not given. It goes under out/ next to
+    # this script; a folder other than test_papers/ gets its own subfolder.
     name = os.path.basename(os.path.normpath(a.folder))
-    a.out = a.out or ("out/check" if name == "test_papers" else f"out/check_{name}")
+    if not a.out:
+        sub = "check" if name == "test_papers" else f"check_{name}"
+        a.out = os.path.join(SCRIPT_DIR, "out", sub)
     os.makedirs(a.out, exist_ok=True)
+
+    confirmed = load_confirmed(CONFIRMED_PATH)
 
     paths = sorted(glob.glob(os.path.join(a.folder, "*.pdf")))
     if not paths:
@@ -121,9 +157,9 @@ def main():
             crashes.append(f"{name}: {type(e).__name__}: {e} (pdf2xteink.py line {tb.lineno}: {tb.line})")
             st = {"chapters": "X", "figures": "X", "tables": "X", "equations": "X"}
         est = (max(exp["figure"], default=0), max(exp["table"], default=0))
-        ef, et = CONFIRMED.get(name, est)
-        if name in CONFIRMED and est != CONFIRMED[name]:
-            crashes.append(f"{name}: caption-text estimate {est} differs from confirmed {CONFIRMED[name]}")
+        ef, et = confirmed.get(name, est)
+        if name in confirmed and est != confirmed[name]:
+            crashes.append(f"{name}: caption-text estimate {est} differs from confirmed {confirmed[name]}")
         rows.append((name, st["chapters"], heads, st["figures"], ef, st["tables"], et,
                      st["equations"], merged, exp))
 
